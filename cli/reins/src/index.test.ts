@@ -13,7 +13,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { handleMcpRequest } from "./lib/commands/mcp";
 import { classifyGraduation, collapseCorrelatedItems, computeEvidenceMetrics } from "./lib/traces/analyzer";
-import { canonicalProjectName, extractErrorSignature, isIntentEligible, unwrapCodexInput } from "./lib/traces/parser";
+import {
+  canonicalProjectName,
+  extractErrorSignature,
+  isIntentEligible,
+  parseClaudeSession,
+  redactText,
+  unwrapCodexInput,
+} from "./lib/traces/parser";
 
 const CLI_PATH = resolve(import.meta.dir, "index.ts");
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
@@ -212,6 +219,90 @@ describe("reins doctor (static instructions + mechanical checks)", () => {
 });
 
 describe("trace heuristics & parser fixes", () => {
+  test("redacts fine-grained GitHub PATs and npm tokens outside Bearer headers", () => {
+    const sample = "GH_TOKEN=github_pat_11ABCDEF1234567890_xyz987654321000 NPM_TOKEN=npm_1234567890abcdefghij1234";
+    const redacted = redactText(sample, false);
+    expect(redacted).not.toContain("github_pat_");
+    expect(redacted).not.toContain("npm_1234");
+    expect(redacted).toContain("[REDACTED_GH_TOKEN]");
+    expect(redacted).toContain("[REDACTED_NPM_TOKEN]");
+  });
+
+  test("skips diagnostic Read calls and picks the actual shell recovery command", () => {
+    const dir = makeTempDir("recovery-evidence-");
+    const traceFile = join(dir, "session.jsonl");
+    const rows = [
+      {
+        sessionId: "s-rec",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:00Z",
+        message: { role: "user", content: "Run tests and fix failures" },
+      },
+      {
+        sessionId: "s-rec",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:01Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "npm test" } }],
+        },
+      },
+      {
+        sessionId: "s-rec",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:02Z",
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "c1", is_error: true, content: "Error: Cannot find module 'vitest'" },
+          ],
+        },
+      },
+      {
+        sessionId: "s-rec",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:03Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "c2", name: "Read", input: { file_path: "package.json" } }],
+        },
+      },
+      {
+        sessionId: "s-rec",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:04Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "c2", is_error: false, content: "{}" }],
+        },
+      },
+      {
+        sessionId: "s-rec",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:05Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "c3", name: "Bash", input: { command: "npm install && npm test" } }],
+        },
+      },
+      {
+        sessionId: "s-rec",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:06Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "c3", is_error: false, content: "All tests passed" }],
+        },
+      },
+    ];
+    writeFileSync(traceFile, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf-8");
+
+    const ep = parseClaudeSession(traceFile);
+    expect(ep?.recoveries.length).toBe(1);
+    expect(ep?.recoveries[0]?.recovery_tool).toBe("Bash");
+    expect(ep?.recoveries[0]?.recovery_input).toBe("npm install && npm test");
+  });
+
   test("rolls up T3, Codex, and Conductor worktree paths to canonical repo name", () => {
     expect(canonicalProjectName("/Users/dev/.t3/worktrees/agent-friends/t3-b653eda1-6461c3bb2c88ffb7")).toBe(
       "agent-friends",

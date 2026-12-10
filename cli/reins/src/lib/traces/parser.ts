@@ -11,11 +11,17 @@ const CHUNK_BYTES = 256 * 1024;
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/\b(sk-[A-Za-z0-9_-]{20,})\b/g, "[REDACTED_API_KEY]"],
+  [/\b(github_pat_[A-Za-z0-9_]{20,})\b/g, "[REDACTED_GH_TOKEN]"],
   [/\b(gh[pousr]_[A-Za-z0-9]{20,})\b/g, "[REDACTED_GH_TOKEN]"],
   [/\b(xox[baprs]-[A-Za-z0-9-]{16,})\b/g, "[REDACTED_SLACK_TOKEN]"],
   [/\b(pypi-[A-Za-z0-9_-]{20,})\b/g, "[REDACTED_PYPI_TOKEN]"],
+  [/\b(npm_[A-Za-z0-9]{20,})\b/g, "[REDACTED_NPM_TOKEN]"],
   [/Bearer\s+[A-Za-z0-9._-]{20,}/gi, "Bearer [REDACTED_TOKEN]"],
 ];
+
+const SHELL_TOOLS = new Set(["Bash", "Shell", "shell", "exec", "exec_command"]);
+const DIAGNOSTIC_ONLY_SHELL_RE =
+  /^\s*(?:ls|cat|head|tail|sed\s+-n|rg|grep|find|pwd|which|git\s+status|git\s+diff|git\s+log)\b/i;
 
 const FLUFF_RE =
   /^(?:y|yes|yep|yeah|no|nope|ok|okay|k|sure|thanks|thank you|thx|ty|lgtm|looks good|sounds good|go ahead|do it|continue|proceed|both|approved|merge it|ship it|nice|great|awesome|cool|perfect|done)[.!?\s]*$/i;
@@ -370,6 +376,68 @@ function extractFilesFromTool(toolName: string, inputText: string): string[] {
   return matches ? [...new Set(matches)].slice(0, 6) : [];
 }
 
+function extractCommandTokens(cmd: string): Set<string> {
+  const stop = new Set(["cd", "ls", "cat", "head", "tail", "echo", "env", "run", "the", "and", "2>&1"]);
+  return new Set(
+    cmd
+      .toLowerCase()
+      .split(/[^a-z0-9:._/-]+/)
+      .filter((tok) => tok.length >= 3 && !stop.has(tok)),
+  );
+}
+
+function findVerifiedRecovery(events: ToolEvent[], failedIdx: number, rawSig: string): ToolEvent | null {
+  const failed = events[failedIdx];
+  if (!failed) return null;
+
+  const isFailedShell = SHELL_TOOLS.has(failed.toolName);
+  const failedTokens = extractCommandTokens(failed.inputText);
+  const isStaleReadError = /file has been modified since read/i.test(rawSig);
+  const windowEnd = Math.min(events.length, failedIdx + 9);
+
+  let fallbackCandidate: ToolEvent | null = null;
+
+  for (let j = failedIdx + 1; j < windowEnd; j++) {
+    const candidate = events[j];
+    if (!candidate || candidate.isError) continue;
+    const trimmedInput = candidate.inputText.trim();
+    if (!trimmedInput) continue;
+
+    // Allow Read on the same file when Write/Edit failed with "File has been modified since read".
+    if (isStaleReadError && candidate.toolName === "Read" && trimmedInput === failed.inputText.trim()) {
+      return candidate;
+    }
+
+    // Require matching tool family so read-only investigation steps (Read/Grep/Glob) are not mistaken for shell fixes.
+    if (isFailedShell) {
+      if (!SHELL_TOOLS.has(candidate.toolName)) continue;
+      if (trimmedInput === failed.inputText.trim()) continue;
+
+      const candTokens = extractCommandTokens(trimmedInput);
+      let sharedTokens = 0;
+      for (const tok of failedTokens) {
+        if (candTokens.has(tok)) sharedTokens++;
+      }
+
+      // Strong evidence: subsequent shell command re-runs/resolves the failed operation.
+      if (sharedTokens > 0 && !DIAGNOSTIC_ONLY_SHELL_RE.test(trimmedInput)) {
+        return candidate;
+      }
+      if (!fallbackCandidate && !DIAGNOSTIC_ONLY_SHELL_RE.test(trimmedInput)) {
+        fallbackCandidate = candidate;
+      }
+      continue;
+    }
+
+    // For non-shell tools, require the same tool succeeding on a related/updated input.
+    if (candidate.toolName === failed.toolName && trimmedInput !== failed.inputText.trim()) {
+      return candidate;
+    }
+  }
+
+  return fallbackCandidate;
+}
+
 function buildRecoveriesAndCorrections(
   sessionId: string,
   harness: HarnessName,
@@ -388,17 +456,7 @@ function buildRecoveriesAndCorrections(
     const rawSig = extractErrorSignature(failed.outputText);
     if (!rawSig) continue;
 
-    // Look ahead up to 4 tool calls for a successful recovery step.
-    let recovery: ToolEvent | null = null;
-    for (let j = i + 1; j < Math.min(events.length, i + 5); j++) {
-      const candidate = events[j];
-      if (!candidate || candidate.isError) continue;
-      if (!candidate.inputText.trim()) continue;
-      // Avoid matching identical no-op retry with no outcome.
-      if (candidate.toolName === failed.toolName && candidate.inputText.trim() === failed.inputText.trim()) continue;
-      recovery = candidate;
-      break;
-    }
+    const recovery = findVerifiedRecovery(events, i, rawSig);
     if (!recovery) continue;
 
     const sig = redactText(rawSig, redactPaths);
