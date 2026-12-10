@@ -1,8 +1,14 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import vm from "node:vm";
 import { scanWorkflowsForEnforcement } from "../detection";
 import { findFiles } from "../filesystem";
 import type { HarnessCheck } from "../types";
+import { isContainedInRoot } from "./instructions";
+
+const MAX_CUSTOM_CHECK_BYTES = 256 * 1024;
+const MAX_CUSTOM_PATTERN_LEN = 200;
+const REGEX_TIMEOUT_MS = 50;
 
 interface CustomCheck {
   name: string;
@@ -319,6 +325,69 @@ function checkScopedRules(targetDir: string): HarnessCheck | null {
   return null;
 }
 
+function readBoundedText(filePath: string): string {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const size = Math.min(statSync(filePath).size, MAX_CUSTOM_CHECK_BYTES);
+    if (size === 0) return "";
+    const buf = Buffer.allocUnsafe(size);
+    const bytesRead = readSync(fd, buf, 0, size, 0);
+    return buf.subarray(0, bytesRead).toString("utf-8");
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function testRegexBounded(
+  pattern: string,
+  content: string,
+): { ok: true; matched: boolean } | { ok: false; reason: string } {
+  if (pattern.length > MAX_CUSTOM_PATTERN_LEN) {
+    return { ok: false, reason: `regex exceeds ${MAX_CUSTOM_PATTERN_LEN} characters` };
+  }
+  if (/([+*?]\)?[+*?]|(\.\*){3,}|\\[1-9])/.test(pattern)) {
+    return { ok: false, reason: "regex rejected (unsafe quantifiers or backreference)" };
+  }
+  try {
+    // Validate compilation first.
+    new RegExp(pattern, "i");
+  } catch {
+    return { ok: false, reason: "invalid regex pattern" };
+  }
+  try {
+    const matched = Boolean(
+      vm.runInNewContext('new RegExp(pattern, "i").test(content)', { pattern, content }, { timeout: REGEX_TIMEOUT_MS }),
+    );
+    return { ok: true, matched };
+  } catch {
+    return { ok: false, reason: `regex evaluation exceeded ${REGEX_TIMEOUT_MS}ms budget` };
+  }
+}
+
+function resolveContainedCustomPath(
+  rootReal: string,
+  relCheckPath: string,
+): { safe: boolean; fullPath: string; exists: boolean } {
+  if (isAbsolute(relCheckPath)) return { safe: false, fullPath: "", exists: false };
+  const candidate = resolve(rootReal, relCheckPath);
+  if (!isContainedInRoot(rootReal, candidate)) return { safe: false, fullPath: "", exists: false };
+  if (!existsSync(candidate)) return { safe: true, fullPath: candidate, exists: false };
+  try {
+    const actual = realpathSync(candidate);
+    if (!isContainedInRoot(rootReal, actual)) return { safe: false, fullPath: "", exists: false };
+    return { safe: true, fullPath: actual, exists: true };
+  } catch {
+    return { safe: false, fullPath: "", exists: false };
+  }
+}
+
 function runCustomChecks(targetDir: string): HarnessCheck[] {
   const checksPath = join(targetDir, ".reins", "custom-checks.json");
   if (!existsSync(checksPath)) return [];
@@ -340,39 +409,40 @@ function runCustomChecks(targetDir: string): HarnessCheck[] {
   }
 
   if (!Array.isArray(parsed.checks)) return [];
+  const rootReal = realpathSync(resolve(targetDir));
   const results: HarnessCheck[] = [];
   for (const raw of parsed.checks) {
     if (typeof raw !== "object" || raw === null) continue;
     const check = raw as Partial<CustomCheck>;
     if (!check.name || !check.path || (check.type !== "file-exists" && check.type !== "file-contains")) continue;
-    const fullPath = join(targetDir, check.path);
 
-    if (check.type === "file-exists") {
-      const ok = existsSync(fullPath);
+    const resolved = resolveContainedCustomPath(rootReal, check.path);
+    if (!resolved.safe) {
       results.push({
         code: `custom.${check.name}`,
         category: "mechanical",
         path: check.path,
-        status: ok ? "pass" : "fail",
-        message: `[custom] ${check.name}: ${check.path} ${ok ? "exists" : "missing"}.`,
-        fix: ok ? "" : `Restore or create ${check.path}.`,
+        status: "fail",
+        message: `[custom] ${check.name}: path escapes target repository (${check.path}).`,
+        fix: "Restrict custom-checks.json paths to files inside the repository.",
+      });
+      continue;
+    }
+
+    if (check.type === "file-exists") {
+      results.push({
+        code: `custom.${check.name}`,
+        category: "mechanical",
+        path: check.path,
+        status: resolved.exists ? "pass" : "fail",
+        message: `[custom] ${check.name}: ${check.path} ${resolved.exists ? "exists" : "missing"}.`,
+        fix: resolved.exists ? "" : `Restore or create ${check.path}.`,
       });
       continue;
     }
 
     if (check.type === "file-contains" && check.pattern) {
-      if (/([+*?]\)?[+*?]|(\.\*){3,})/.test(check.pattern)) {
-        results.push({
-          code: `custom.${check.name}`,
-          category: "mechanical",
-          path: check.path,
-          status: "warn",
-          message: `[custom] ${check.name}: regex rejected (nested quantifiers).`,
-          fix: "Simplify the regex pattern in .reins/custom-checks.json.",
-        });
-        continue;
-      }
-      if (!existsSync(fullPath)) {
+      if (!resolved.exists) {
         results.push({
           code: `custom.${check.name}`,
           category: "mechanical",
@@ -384,15 +454,26 @@ function runCustomChecks(targetDir: string): HarnessCheck[] {
         continue;
       }
       try {
-        const regex = new RegExp(check.pattern, "i");
-        const matched = regex.test(readFileSync(fullPath, "utf-8"));
+        const content = readBoundedText(resolved.fullPath);
+        const matchRes = testRegexBounded(check.pattern, content);
+        if (!matchRes.ok) {
+          results.push({
+            code: `custom.${check.name}`,
+            category: "mechanical",
+            path: check.path,
+            status: "warn",
+            message: `[custom] ${check.name}: ${matchRes.reason}.`,
+            fix: "Simplify the regex pattern in .reins/custom-checks.json.",
+          });
+          continue;
+        }
         results.push({
           code: `custom.${check.name}`,
           category: "mechanical",
           path: check.path,
-          status: matched ? "pass" : "fail",
-          message: `[custom] ${check.name}: pattern ${matched ? "matched" : "not found"} in ${check.path}.`,
-          fix: matched ? "" : `Ensure ${check.path} satisfies '${check.pattern}'.`,
+          status: matchRes.matched ? "pass" : "fail",
+          message: `[custom] ${check.name}: pattern ${matchRes.matched ? "matched" : "not found"} in ${check.path}.`,
+          fix: matchRes.matched ? "" : `Ensure ${check.path} satisfies '${check.pattern}'.`,
         });
       } catch {
         results.push({
@@ -400,8 +481,8 @@ function runCustomChecks(targetDir: string): HarnessCheck[] {
           category: "mechanical",
           path: check.path,
           status: "warn",
-          message: `[custom] ${check.name}: invalid regex pattern.`,
-          fix: "Fix regex syntax in .reins/custom-checks.json.",
+          message: `[custom] ${check.name}: error reading ${check.path}.`,
+          fix: "Verify file permissions and path in .reins/custom-checks.json.",
         });
       }
     }

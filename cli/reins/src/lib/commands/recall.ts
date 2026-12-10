@@ -29,6 +29,10 @@ export function runRecall(options: RecallOptions): void {
     episodes = synced.episodes;
   }
 
+  if (options.harness && options.harness !== "auto") {
+    episodes = episodes.filter((ep) => ep.harness === options.harness);
+  }
+
   const targetDir = !options.all && options.path ? resolve(options.path) : undefined;
   const results = recallFromEpisodes(episodes, options.query, {
     targetDir,

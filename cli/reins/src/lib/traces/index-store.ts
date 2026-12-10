@@ -125,14 +125,21 @@ export function syncTraceIndex(options?: {
 
   for (const entry of entries) {
     const cached = cache.episodes[entry.path];
-    if (cached && Math.abs(cached.source_mtime_ms - entry.mtimeMs) < 1 && !options?.force) {
+    if (
+      cached &&
+      cached.source_mtime_ms > 0 &&
+      Math.abs(cached.source_mtime_ms - entry.mtimeMs) < 1 &&
+      !options?.force
+    ) {
       activeEpisodes.push(cached);
       continue;
     }
 
     const parsed = parseTraceFile(entry, true);
     if (parsed) {
-      cache.episodes[entry.path] = parsed;
+      if (parsed.source_mtime_ms > 0) {
+        cache.episodes[entry.path] = parsed;
+      }
       activeEpisodes.push(parsed);
       newlyIndexed++;
     }

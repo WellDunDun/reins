@@ -12,11 +12,19 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { handleMcpRequest } from "./lib/commands/mcp";
-import { classifyGraduation, collapseCorrelatedItems, computeEvidenceMetrics } from "./lib/traces/analyzer";
+import {
+  classifyGraduation,
+  collapseCorrelatedItems,
+  computeEvidenceMetrics,
+  detectStaticDocDrift,
+  rankRecoveries,
+  renderTracesMarkdown,
+} from "./lib/traces/analyzer";
 import {
   canonicalProjectName,
   extractErrorSignature,
   isIntentEligible,
+  matchesTargetRepo,
   parseClaudeSession,
   redactText,
   unwrapCodexInput,
@@ -143,7 +151,7 @@ describe("reins init (v2 lean)", () => {
 
     const content = readFileSync(join(dir, "AGENTS.md"), "utf-8");
     expect(content).toContain("# demo-app");
-    expect(content).toContain("bun test");
+    expect(content).toContain("bun run test");
     expect(content.split("\n").length).toBeLessThan(40);
   });
 
@@ -215,6 +223,34 @@ describe("reins doctor (static instructions + mechanical checks)", () => {
     expect(codes.get("mechanical.hooks")).toBe("pass");
     expect(codes.get("mechanical.mcp-bloat")).toBe("warn");
     expect(codes.get("custom.has-biome")).toBe("pass");
+  });
+
+  test("rejects custom checks that escape the repo root via traversal or symlink", () => {
+    const dir = makeTempDir();
+    const outsideDir = makeTempDir("outside-");
+    const secretFile = join(outsideDir, "secret.txt");
+    writeFileSync(secretFile, "TOP_SECRET_VALUE");
+    writeFileSync(join(dir, "AGENTS.md"), "# Repo\n");
+    symlinkSync(secretFile, join(dir, "linked-secret.txt"));
+    mkdirSync(join(dir, ".reins"), { recursive: true });
+    writeFileSync(
+      join(dir, ".reins", "custom-checks.json"),
+      JSON.stringify({
+        checks: [
+          { name: "escape-rel", type: "file-exists", path: "../outside" },
+          { name: "escape-sym", type: "file-contains", path: "linked-secret.txt", pattern: "TOP_SECRET" },
+        ],
+      }),
+    );
+
+    const res = runCli(["doctor", dir, "--no-traces"]);
+    expect(res.exitCode).toBe(0);
+    const doc = JSON.parse(res.stdout);
+    const byCode = new Map(doc.checks.map((c: { code: string; status: string; message: string }) => [c.code, c]));
+    expect((byCode.get("custom.escape-rel") as { status: string }).status).toBe("fail");
+    expect((byCode.get("custom.escape-sym") as { status: string; message: string }).message).toContain(
+      "escapes target repository",
+    );
   });
 });
 
@@ -301,6 +337,298 @@ describe("trace heuristics & parser fixes", () => {
     expect(ep?.recoveries.length).toBe(1);
     expect(ep?.recoveries[0]?.recovery_tool).toBe("Bash");
     expect(ep?.recoveries[0]?.recovery_input).toBe("npm install && npm test");
+  });
+
+  test("ignores pending/unrelated shell calls, keeps confirmed reruns after Edit, and preserves tail lines in >2500-line sessions", () => {
+    const dir = makeTempDir("recovery-strict-");
+
+    // 1. Pending tool call & unrelated shell call must NOT be promoted as recovery.
+    const f1 = join(dir, "unrelated.jsonl");
+    const rows1 = [
+      {
+        sessionId: "s-unrel",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:00Z",
+        message: { role: "user", content: "Run tests" },
+      },
+      {
+        sessionId: "s-unrel",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:01Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "npm test" } }],
+        },
+      },
+      {
+        sessionId: "s-unrel",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:02Z",
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "c1", is_error: true, content: "Error: Cannot find module 'vitest'" },
+          ],
+        },
+      },
+      {
+        sessionId: "s-unrel",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:03Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "c2", name: "Bash", input: { command: "printf ready" } }],
+        },
+      },
+      {
+        sessionId: "s-unrel",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:04Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "c2", is_error: false, content: "ready" }],
+        },
+      },
+      {
+        sessionId: "s-unrel",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T10:00:05Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "c3", name: "Bash", input: { command: "npm install && npm test" } }],
+        },
+      },
+    ];
+    writeFileSync(f1, `${rows1.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf-8");
+    expect(parseClaudeSession(f1)?.recoveries.length).toBe(0);
+
+    // 2. Confirmed rerun after Edit IS captured with intervening context.
+    const f2 = join(dir, "rerun.jsonl");
+    const rows2 = [
+      {
+        sessionId: "s-rerun",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T11:00:00Z",
+        message: { role: "user", content: "Fix test failure" },
+      },
+      {
+        sessionId: "s-rerun",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T11:00:01Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "npm test" } }],
+        },
+      },
+      {
+        sessionId: "s-rerun",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T11:00:02Z",
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "c1", is_error: true, content: "Error: Cannot find module './helper'" },
+          ],
+        },
+      },
+      {
+        sessionId: "s-rerun",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T11:00:03Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "c2", name: "Edit", input: { file_path: "src/index.ts" } }],
+        },
+      },
+      {
+        sessionId: "s-rerun",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T11:00:04Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "c2", is_error: false, content: "ok" }],
+        },
+      },
+      {
+        sessionId: "s-rerun",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T11:00:05Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "c3", name: "Bash", input: { command: "npm test" } }],
+        },
+      },
+      {
+        sessionId: "s-rerun",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T11:00:06Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "c3", is_error: false, content: "passed" }],
+        },
+      },
+    ];
+    writeFileSync(f2, `${rows2.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf-8");
+    const ep2 = parseClaudeSession(f2);
+    expect(ep2?.recoveries.length).toBe(1);
+    expect(ep2?.recoveries[0]?.recovery_input).toContain("Edit(src/index.ts) -> npm test");
+
+    // 3. Tail preservation beyond 2500 lines.
+    const f3 = join(dir, "long.jsonl");
+    const longLines: string[] = [
+      JSON.stringify({
+        sessionId: "s-long",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-06T12:00:00Z",
+        message: { role: "user", content: "Long session work" },
+      }),
+    ];
+    for (let i = 0; i < 2600; i++) {
+      longLines.push(
+        JSON.stringify({ sessionId: "s-long", timestamp: "2026-12-06T12:01:00Z", type: "progress", n: i }),
+      );
+    }
+    longLines.push(
+      JSON.stringify({
+        sessionId: "s-long",
+        timestamp: "2026-12-06T12:10:00Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "late1", name: "Bash", input: { command: "npm run check:mcp" } }],
+        },
+      }),
+      JSON.stringify({
+        sessionId: "s-long",
+        timestamp: "2026-12-06T12:10:01Z",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "late1",
+              is_error: true,
+              content: "Error: Cannot find module './mcp.cjs'",
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        sessionId: "s-long",
+        timestamp: "2026-12-06T12:10:02Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "late2", name: "Bash", input: { command: "npm run build && npm run check:mcp" } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        sessionId: "s-long",
+        timestamp: "2026-12-06T12:10:03Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "late2", is_error: false, content: "ok" }],
+        },
+      }),
+    );
+    writeFileSync(f3, `${longLines.join("\n")}\n`, "utf-8");
+    const ep3 = parseClaudeSession(f3);
+    expect(ep3?.project).toBe("demo");
+    expect(ep3?.recoveries.length).toBe(1);
+    expect(ep3?.recoveries[0]?.recovery_input).toBe("npm run build && npm run check:mcp");
+  });
+
+  test("does not match unrelated checkouts sharing a basename, counts support per recovery identity, redacts drift commands, and excludes exploratory items from skill export", () => {
+    expect(matchesTargetRepo({ project: "app", cwd: "/work/client-b/app" }, "/work/client-a/app")).toBe(false);
+    expect(
+      matchesTargetRepo({ project: "app", cwd: "/Users/dev/.t3/worktrees/app/t3-123" }, "/work/client-a/app"),
+    ).toBe(true);
+
+    // Two sessions with the same error but DIFFERENT fixes must remain exploratory (1s each).
+    const ranked = rankRecoveries([
+      {
+        arc_id: "a1",
+        session_id: "s1",
+        harness: "claude-code",
+        project: "app",
+        timestamp: "2026-12-01T10:00:00Z",
+        failed_tool: "Bash",
+        failed_input: "npm test",
+        error_signature: "Error: Cannot find module './x'",
+        recovery_tool: "Bash",
+        recovery_input: "npm run build && npm test",
+        recovery_outcome: "ok",
+      },
+      {
+        arc_id: "a2",
+        session_id: "s2",
+        harness: "claude-code",
+        project: "app",
+        timestamp: "2026-12-02T10:00:00Z",
+        failed_tool: "Bash",
+        failed_input: "npm test",
+        error_signature: "Error: Cannot find module './x'",
+        recovery_tool: "Bash",
+        recovery_input: "npm install && npm test",
+        recovery_outcome: "ok",
+      },
+    ]);
+    expect(ranked.length).toBe(2);
+    expect(ranked.every((r) => r.evidence_state === "exploratory")).toBe(true);
+
+    // Skill export must omit exploratory recoveries.
+    const skillMd = renderTracesMarkdown(
+      {
+        command: "traces",
+        schema_version: "2.0",
+        project: "app",
+        scope: "repo",
+        sessions_scanned: 1,
+        sessions_matched: 1,
+        by_harness: { "claude-code": 1 },
+        recoveries_deduped: 1,
+        verified_recoveries: 0,
+        corrections_deduped: 0,
+        verified_corrections: 0,
+        doc_drift_alerts: [],
+        recoveries: ranked,
+        corrections: [],
+        top_projects: [{ project: "app", sessions: 1 }],
+      },
+      "app-ops",
+    );
+    expect(skillMd).not.toContain("npm run build && npm test");
+
+    // Doc drift redacts credentials inside documented commands.
+    const docDir = makeTempDir("drift-redact-");
+    const docFile = join(docDir, "AGENTS.md");
+    writeFileSync(
+      docFile,
+      "Run `npm run deploy --token=github_pat_11ABCDEF1234567890_xyz987654321000 --publish-production`.\n",
+    );
+    const alerts = detectStaticDocDrift(
+      [docFile],
+      [],
+      [
+        {
+          correction_id: "c1",
+          session_id: "s1",
+          harness: "claude-code",
+          project: "app",
+          timestamp: "2026-12-01T10:00:00Z",
+          preceding_action: "Bash: deploy",
+          user_correction: "Don't pass --publish-production directly",
+          agent_followup: "dry run",
+          support_sessions: 1,
+          project_diversity: 1,
+          confidence: 0.6,
+          evidence_state: "exploratory",
+        },
+      ],
+    );
+    expect(alerts.length).toBe(1);
+    expect(alerts[0]?.documented_command).not.toContain("github_pat_");
+    expect(alerts[0]?.documented_command).toContain("[REDACTED_GH_TOKEN]");
   });
 
   test("rolls up T3, Codex, and Conductor worktree paths to canonical repo name", () => {

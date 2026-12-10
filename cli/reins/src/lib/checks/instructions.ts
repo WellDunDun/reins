@@ -1,5 +1,5 @@
 import { type Dirent, existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { HarnessCheck } from "../types";
 
 const IGNORED_DIRS = new Set([
@@ -52,6 +52,11 @@ function isExternalTarget(target: string): boolean {
   return /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith("#") || target.startsWith("//");
 }
 
+export function isContainedInRoot(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 function resolveLocalFile(root: string, sourceFile: string, target: string): string | undefined {
   if (isExternalTarget(target)) return undefined;
   let decoded: string;
@@ -69,8 +74,7 @@ function resolveLocalFile(root: string, sourceFile: string, target: string): str
   } catch {
     return undefined;
   }
-  const rel = relative(root, actual);
-  if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return undefined;
+  if (!isContainedInRoot(root, actual)) return undefined;
   try {
     return statSync(actual).isFile() ? actual : undefined;
   } catch {
@@ -129,8 +133,7 @@ function checkLocalLinks(root: string, filePath: string, relPath: string, conten
     }
     try {
       const actual = realpathSync(candidate);
-      const rel = relative(root, actual);
-      if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
+      if (!isContainedInRoot(root, actual)) {
         brokenCount++;
         checks.push({
           code: "instructions.link-outside-repo",

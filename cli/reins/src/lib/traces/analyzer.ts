@@ -11,6 +11,7 @@ import type {
   TracesReport,
   UserCorrection,
 } from "../types";
+import { redactText } from "./parser";
 
 const BURST_WINDOW_MS = 5 * 60 * 1000; // SelfTune 5-minute correlated burst collapse
 
@@ -107,12 +108,16 @@ export function classifyGraduation(arc: ErrorRecoveryArc): { target: GraduationT
   };
 }
 
+function recoveryIdentityKey(rec: ErrorRecoveryArc): string {
+  return `${normalizeKey(rec.error_signature)}|${normalizeKey(rec.recovery_tool)}|${normalizeKey(rec.recovery_input)}`;
+}
+
 export function rankRecoveries(rawRecoveries: ErrorRecoveryArc[]): RankedRecovery[] {
-  const deduped = collapseCorrelatedItems(rawRecoveries, (r) => normalizeKey(r.error_signature));
+  const deduped = collapseCorrelatedItems(rawRecoveries, (r) => recoveryIdentityKey(r));
   const groups = new Map<string, { sessions: Set<string>; projects: Set<string>; representative: ErrorRecoveryArc }>();
 
   for (const rec of deduped) {
-    const key = normalizeKey(rec.error_signature);
+    const key = recoveryIdentityKey(rec);
     const existing = groups.get(key);
     if (!existing) {
       groups.set(key, {
@@ -188,7 +193,7 @@ export function rankCorrections(rawCorrections: UserCorrection[]): RankedCorrect
 function extractDocumentedCommands(markdown: string): string[] {
   const commands = new Set<string>();
   const cmdRe =
-    /`((?:npm|npx|pnpm|bun|bunx|yarn|uv|uvx|pytest|python3?|pip|cargo|go|make|git|gh|docker|reins)\s+[^`\n]{2,80})`/g;
+    /`((?:npm|npx|pnpm|bun|bunx|yarn|uv|uvx|pytest|python3?|pip|cargo|go|make|git|gh|docker|reins)\s+[^`\n]{2,160})`/g;
   for (const match of markdown.matchAll(cmdRe)) {
     if (match[1]) commands.add(match[1].trim());
   }
@@ -225,7 +230,7 @@ export function detectStaticDocDrift(
           seen.add(key);
           alerts.push({
             doc_file: docName,
-            documented_command: cmd,
+            documented_command: redactText(cmd),
             drift_type: "failed_in_trace",
             evidence: rec.error_signature,
             working_fix: `${rec.recovery_tool}: ${rec.recovery_input.slice(0, 160)}`,
@@ -244,7 +249,7 @@ export function detectStaticDocDrift(
           seen.add(key);
           alerts.push({
             doc_file: docName,
-            documented_command: cmd,
+            documented_command: redactText(cmd),
             drift_type: "user_corrected",
             evidence: cor.user_correction.slice(0, 180),
             working_fix: cor.agent_followup,
@@ -340,10 +345,17 @@ export function renderTracesMarkdown(report: TracesReport, asSkill?: string): st
     lines.push("");
   }
 
-  if (report.recoveries.length > 0) {
+  const recoveriesToShow = asSkill
+    ? report.recoveries.filter((r) => r.evidence_state === "verified")
+    : report.recoveries;
+  const correctionsToShow = asSkill
+    ? report.corrections.filter((c) => c.evidence_state === "verified")
+    : report.corrections;
+
+  if (recoveriesToShow.length > 0) {
     lines.push("## Recurring Error → Recovery Runbook");
     lines.push("");
-    for (const r of report.recoveries) {
+    for (const r of recoveriesToShow) {
       lines.push(
         `- **[${r.evidence_state} · ${r.support_sessions} session(s), conf=${r.confidence} · graduate→\`${r.graduation_target}\`]** \`${r.failed_tool}\` failed with: \`${r.error_signature}\``,
       );
@@ -353,10 +365,10 @@ export function renderTracesMarkdown(report: TracesReport, asSkill?: string): st
     lines.push("");
   }
 
-  if (report.corrections.length > 0) {
+  if (correctionsToShow.length > 0) {
     lines.push("## Developer Corrections");
     lines.push("");
-    for (const c of report.corrections) {
+    for (const c of correctionsToShow) {
       lines.push(
         `- **[${c.evidence_state} · ${c.support_sessions} session(s), conf=${c.confidence}]** "${c.user_correction}"`,
       );

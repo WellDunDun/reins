@@ -20,7 +20,7 @@ function detectCommands(targetDir: string): { install: string; test: string; lin
           : existsSync(join(targetDir, "pnpm-lock.yaml"))
             ? "pnpm"
             : "npm";
-      const run = runner === "npm" ? "npm run" : runner;
+      const run = runner === "npm" || runner === "bun" ? `${runner} run` : runner;
       return {
         install: `${runner} install`,
         test: "test" in scripts ? `${run} test` : `${run} test # TODO: verify`,

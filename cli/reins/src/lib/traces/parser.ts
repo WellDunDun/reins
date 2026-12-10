@@ -64,13 +64,15 @@ const GENERIC_ERROR_SIGNATURES = new Set([
   "failed",
 ]);
 
+type ToolStatus = "pending" | "succeeded" | "failed";
+
 interface ToolEvent {
   seq: number;
   callId: string;
   toolName: string;
   inputText: string;
   outputText: string;
-  isError: boolean;
+  status: ToolStatus;
   timestamp: string;
 }
 
@@ -121,18 +123,41 @@ export function canonicalProjectName(cwd: string): string {
   return base || "unknown";
 }
 
-export function matchesTargetRepo(episode: Pick<TraceEpisode, "project" | "cwd">, targetDir: string): boolean {
-  const targetAbs = resolve(targetDir);
-  const targetName = canonicalProjectName(targetAbs).toLowerCase();
-  const baseName = basename(targetAbs).toLowerCase();
-  const epProj = episode.project.toLowerCase();
-  if (epProj === targetName || epProj === baseName) return true;
-  if (episode.cwd) {
-    const epCwd = episode.cwd.replace(/^~/, HOME_DIR);
-    if (epCwd === targetAbs || epCwd.startsWith(`${targetAbs}/`)) return true;
-    if (canonicalProjectName(epCwd).toLowerCase() === targetName) return true;
+const WORKTREE_PATTERNS: RegExp[] = [
+  /\/\.t3\/worktrees\/([^/]+)(?:\/|$)/,
+  /\/\.codex\/worktrees\/[^/]+\/([^/]+)(?:\/|$)/,
+  /\/conductor\/workspaces\/([^/]+)(?:\/|$)/,
+  /\/([^/]+)\/\.claude\/worktrees(?:\/|$)/,
+  /\/([^/]+)\/\.worktrees(?:\/|$)/,
+];
+
+function extractWorktreeRepoName(cwd: string): string | null {
+  const normalized = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+  for (const re of WORKTREE_PATTERNS) {
+    const match = normalized.match(re);
+    if (match?.[1]) return match[1];
   }
-  return false;
+  return null;
+}
+
+export function matchesTargetRepo(episode: Pick<TraceEpisode, "project" | "cwd">, targetDir: string): boolean {
+  const targetAbs = resolve(targetDir).replace(/\\/g, "/").replace(/\/+$/, "");
+  const targetName = canonicalProjectName(targetAbs).toLowerCase();
+
+  if (episode.cwd) {
+    const expanded = (episode.cwd.startsWith("~") ? `${HOME_DIR}${episode.cwd.slice(1)}` : episode.cwd)
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "");
+    if (expanded === targetAbs || expanded.startsWith(`${targetAbs}/`)) return true;
+
+    const worktreeRepo = extractWorktreeRepoName(expanded);
+    if (worktreeRepo && worktreeRepo.toLowerCase() === targetName) return true;
+
+    // Concrete non-worktree checkout in a different directory must NOT match by basename alone.
+    return false;
+  }
+
+  return episode.project.toLowerCase() === targetName;
 }
 
 /**
@@ -291,16 +316,42 @@ export function extractErrorSignature(rawOutput: string): string | null {
   return null;
 }
 
-function readBoundedLines(filePath: string): string[] {
+const HEAD_PRESERVE_LINES = 100;
+
+interface BoundedReadResult {
+  lines: string[];
+  stableMtimeMs: number; // 0 when file changed mid-read so caller does not cache a stale snapshot
+}
+
+function readBoundedLinesOnce(filePath: string): string[] {
   let fd: number | null = null;
   try {
     fd = openSync(filePath, "r");
-    const lines: string[] = [];
+    const head: string[] = [];
+    const tailBudget = Math.max(100, MAX_LINES_PER_FILE - HEAD_PRESERVE_LINES);
+    const tailRing: string[] = [];
+    let tailWriteIdx = 0;
+    let tailCount = 0;
+
+    const pushLine = (line: string): void => {
+      if (head.length < HEAD_PRESERVE_LINES) {
+        head.push(line);
+        return;
+      }
+      if (tailRing.length < tailBudget) {
+        tailRing.push(line);
+      } else {
+        tailRing[tailWriteIdx] = line;
+        tailWriteIdx = (tailWriteIdx + 1) % tailBudget;
+      }
+      tailCount++;
+    };
+
     const buf = Buffer.allocUnsafe(CHUNK_BYTES);
     let carry = "";
     let skippingLongLine = false;
 
-    while (lines.length < MAX_LINES_PER_FILE) {
+    while (true) {
       const bytesRead = readSync(fd, buf, 0, CHUNK_BYTES, null);
       if (bytesRead <= 0) break;
       const chunk = buf.subarray(0, bytesRead).toString("utf-8");
@@ -313,8 +364,7 @@ function readBoundedLines(filePath: string): string[] {
           continue;
         }
         if (part.length <= MAX_LINE_BYTES) {
-          lines.push(part);
-          if (lines.length >= MAX_LINES_PER_FILE) break;
+          pushLine(part);
         }
       }
 
@@ -324,10 +374,14 @@ function readBoundedLines(filePath: string): string[] {
       }
     }
 
-    if (!skippingLongLine && carry.length > 0 && carry.length <= MAX_LINE_BYTES && lines.length < MAX_LINES_PER_FILE) {
-      lines.push(carry);
+    if (!skippingLongLine && carry.length > 0 && carry.length <= MAX_LINE_BYTES) {
+      pushLine(carry);
     }
-    return lines;
+
+    if (tailCount <= tailBudget) {
+      return [...head, ...tailRing];
+    }
+    return [...head, ...tailRing.slice(tailWriteIdx), ...tailRing.slice(0, tailWriteIdx)];
   } catch {
     return [];
   } finally {
@@ -339,6 +393,37 @@ function readBoundedLines(filePath: string): string[] {
       }
     }
   }
+}
+
+function readBoundedLines(filePath: string): BoundedReadResult {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let beforeMtime = 0;
+    let beforeSize = 0;
+    try {
+      const stBefore = statSync(filePath);
+      beforeMtime = stBefore.mtimeMs;
+      beforeSize = stBefore.size;
+    } catch {
+      return { lines: [], stableMtimeMs: 0 };
+    }
+
+    const lines = readBoundedLinesOnce(filePath);
+
+    try {
+      const stAfter = statSync(filePath);
+      if (stAfter.mtimeMs === beforeMtime && stAfter.size === beforeSize) {
+        return { lines, stableMtimeMs: beforeMtime };
+      }
+    } catch {
+      return { lines, stableMtimeMs: 0 };
+    }
+
+    if (attempt === 1) {
+      // File kept mutating during both reads — return parsed lines without stamping a current cache mtime.
+      return { lines, stableMtimeMs: 0 };
+    }
+  }
+  return { lines: [], stableMtimeMs: 0 };
 }
 
 function looksLikeShellError(toolName: string, outputText: string): boolean {
@@ -386,32 +471,58 @@ function extractCommandTokens(cmd: string): Set<string> {
   );
 }
 
-function findVerifiedRecovery(events: ToolEvent[], failedIdx: number, rawSig: string): ToolEvent | null {
+const MUTATING_FILE_TOOLS = new Set(["Edit", "Write", "apply_patch", "NotebookEdit"]);
+
+interface VerifiedRecoveryMatch {
+  toolName: string;
+  inputText: string;
+  outputText: string;
+}
+
+function findVerifiedRecovery(events: ToolEvent[], failedIdx: number, rawSig: string): VerifiedRecoveryMatch | null {
   const failed = events[failedIdx];
   if (!failed) return null;
 
   const isFailedShell = SHELL_TOOLS.has(failed.toolName);
   const failedTokens = extractCommandTokens(failed.inputText);
+  const failedInputTrimmed = failed.inputText.trim();
   const isStaleReadError = /file has been modified since read/i.test(rawSig);
   const windowEnd = Math.min(events.length, failedIdx + 9);
 
-  let fallbackCandidate: ToolEvent | null = null;
+  let interveningMutation: ToolEvent | null = null;
 
   for (let j = failedIdx + 1; j < windowEnd; j++) {
     const candidate = events[j];
-    if (!candidate || candidate.isError) continue;
+    // Require a completed, terminal success — ignore pending or failed calls.
+    if (!candidate || candidate.status !== "succeeded") continue;
     const trimmedInput = candidate.inputText.trim();
     if (!trimmedInput) continue;
 
     // Allow Read on the same file when Write/Edit failed with "File has been modified since read".
-    if (isStaleReadError && candidate.toolName === "Read" && trimmedInput === failed.inputText.trim()) {
-      return candidate;
+    if (isStaleReadError && candidate.toolName === "Read" && trimmedInput === failedInputTrimmed) {
+      return { toolName: candidate.toolName, inputText: candidate.inputText, outputText: candidate.outputText };
     }
 
-    // Require matching tool family so read-only investigation steps (Read/Grep/Glob) are not mistaken for shell fixes.
     if (isFailedShell) {
+      if (MUTATING_FILE_TOOLS.has(candidate.toolName)) {
+        interveningMutation = candidate;
+        continue;
+      }
       if (!SHELL_TOOLS.has(candidate.toolName)) continue;
-      if (trimmedInput === failed.inputText.trim()) continue;
+
+      // Exact rerun of the failed command succeeding AFTER an intervening edit/fix confirms recovery.
+      if (trimmedInput === failedInputTrimmed) {
+        if (interveningMutation) {
+          return {
+            toolName: candidate.toolName,
+            inputText: `${interveningMutation.toolName}(${interveningMutation.inputText.trim().slice(0, 100)}) -> ${trimmedInput}`,
+            outputText: candidate.outputText,
+          };
+        }
+        continue;
+      }
+
+      if (DIAGNOSTIC_ONLY_SHELL_RE.test(trimmedInput)) continue;
 
       const candTokens = extractCommandTokens(trimmedInput);
       let sharedTokens = 0;
@@ -419,23 +530,23 @@ function findVerifiedRecovery(events: ToolEvent[], failedIdx: number, rawSig: st
         if (candTokens.has(tok)) sharedTokens++;
       }
 
-      // Strong evidence: subsequent shell command re-runs/resolves the failed operation.
-      if (sharedTokens > 0 && !DIAGNOSTIC_ONLY_SHELL_RE.test(trimmedInput)) {
-        return candidate;
+      // Require demonstrable connection to the failed command (no unrelated shell fallback).
+      if (sharedTokens > 0) {
+        return { toolName: candidate.toolName, inputText: candidate.inputText, outputText: candidate.outputText };
       }
-      if (!fallbackCandidate && !DIAGNOSTIC_ONLY_SHELL_RE.test(trimmedInput)) {
-        fallbackCandidate = candidate;
-      }
+
+      // Record a non-diagnostic mutating shell step (e.g. `npm install` or `git config ...`) in case a rerun follows.
+      interveningMutation = candidate;
       continue;
     }
 
     // For non-shell tools, require the same tool succeeding on a related/updated input.
-    if (candidate.toolName === failed.toolName && trimmedInput !== failed.inputText.trim()) {
-      return candidate;
+    if (candidate.toolName === failed.toolName && trimmedInput !== failedInputTrimmed) {
+      return { toolName: candidate.toolName, inputText: candidate.inputText, outputText: candidate.outputText };
     }
   }
 
-  return fallbackCandidate;
+  return null;
 }
 
 function buildRecoveriesAndCorrections(
@@ -451,7 +562,7 @@ function buildRecoveriesAndCorrections(
 
   for (let i = 0; i < events.length; i++) {
     const failed = events[i];
-    if (!failed || !failed.isError) continue;
+    if (!failed || failed.status !== "failed") continue;
 
     const rawSig = extractErrorSignature(failed.outputText);
     if (!rawSig) continue;
@@ -517,7 +628,7 @@ function buildRecoveriesAndCorrections(
 }
 
 export function parseClaudeSession(filePath: string, redactPaths = true): TraceEpisode | null {
-  const lines = readBoundedLines(filePath);
+  const { lines, stableMtimeMs } = readBoundedLines(filePath);
   if (lines.length === 0) return null;
 
   let sessionId = basename(filePath, ".jsonl");
@@ -563,7 +674,7 @@ export function parseClaudeSession(filePath: string, redactPaths = true): TraceE
           toolName,
           inputText,
           outputText: "",
-          isError: false,
+          status: "pending",
           timestamp: ts || firstTimestamp,
         };
         events.push(ev);
@@ -592,8 +703,9 @@ export function parseClaudeSession(filePath: string, redactPaths = true): TraceE
             if (ev) {
               const { text, exitCode } = unwrapToolOutput(b.content);
               ev.outputText = text;
-              ev.isError =
+              const isErr =
                 Boolean(b.is_error) || (exitCode !== null && exitCode !== 0) || looksLikeShellError(ev.toolName, text);
+              ev.status = isErr ? "failed" : "succeeded";
             }
           } else if (b.type === "text" && typeof b.text === "string") {
             textParts.push(b.text);
@@ -620,33 +732,26 @@ export function parseClaudeSession(filePath: string, redactPaths = true): TraceE
     redactPaths,
   );
 
-  let mtimeMs = 0;
-  try {
-    mtimeMs = statSync(filePath).mtimeMs;
-  } catch {
-    // ignore
-  }
-
   return {
     session_id: sessionId,
     harness: "claude-code",
     project,
     cwd: redactText(cwd, redactPaths),
-    timestamp: firstTimestamp || new Date(mtimeMs || Date.now()).toISOString(),
+    timestamp: firstTimestamp || new Date(stableMtimeMs || Date.now()).toISOString(),
     source_path: filePath,
-    source_mtime_ms: mtimeMs,
+    source_mtime_ms: stableMtimeMs,
     goal: redactText(eligibleGoal.replace(/\s+/g, " ").trim(), redactPaths).slice(0, 260),
     commands_run: [...new Set(commandsRun)].slice(0, 25),
     files_touched: [...filesTouched].slice(0, 25),
     tool_count: events.length,
-    error_count: events.filter((e) => e.isError).length,
+    error_count: events.filter((e) => e.status === "failed").length,
     recoveries,
     corrections,
   };
 }
 
 export function parseCodexSession(filePath: string, redactPaths = true): TraceEpisode | null {
-  const lines = readBoundedLines(filePath);
+  const { lines, stableMtimeMs } = readBoundedLines(filePath);
   if (lines.length === 0) return null;
 
   let sessionId = basename(filePath, ".jsonl");
@@ -716,7 +821,7 @@ export function parseCodexSession(filePath: string, redactPaths = true): TraceEp
           toolName,
           inputText: unwrapped,
           outputText: "",
-          isError: false,
+          status: "pending",
           timestamp: ts || firstTimestamp,
         };
         events.push(ev);
@@ -738,12 +843,18 @@ export function parseCodexSession(filePath: string, redactPaths = true): TraceEp
           const { text, exitCode } = unwrapToolOutput(payload.output);
           ev.outputText = text;
           const startedWithScriptCompleted = /^Script completed\b/i.test(text.trim());
+          const rawStr = typeof payload.output === "string" ? payload.output : "";
+          const isStillRunning =
+            exitCode === null &&
+            !startedWithScriptCompleted &&
+            (/"session_id"\s*:/.test(rawStr) || /\bProcess running with session ID\b/i.test(text));
           const hasExplicitFailureLine =
             /^(?:Error|TypeError|SyntaxError|ReferenceError|fatal|Traceback|FAIL\s)/m.test(text.slice(0, 600)) ||
             /\b(?:Cannot find module|command not found)\b/.test(text.slice(0, 600));
-          ev.isError =
+          const isErr =
             (exitCode !== null && exitCode !== 0) ||
             (exitCode === null && !startedWithScriptCompleted && hasExplicitFailureLine);
+          ev.status = isErr ? "failed" : isStillRunning ? "pending" : "succeeded";
         }
       }
     }
@@ -762,26 +873,19 @@ export function parseCodexSession(filePath: string, redactPaths = true): TraceEp
     redactPaths,
   );
 
-  let mtimeMs = 0;
-  try {
-    mtimeMs = statSync(filePath).mtimeMs;
-  } catch {
-    // ignore
-  }
-
   return {
     session_id: sessionId,
     harness: "codex",
     project,
     cwd: redactText(cwd, redactPaths),
-    timestamp: firstTimestamp || new Date(mtimeMs || Date.now()).toISOString(),
+    timestamp: firstTimestamp || new Date(stableMtimeMs || Date.now()).toISOString(),
     source_path: filePath,
-    source_mtime_ms: mtimeMs,
+    source_mtime_ms: stableMtimeMs,
     goal: redactText(eligibleGoal.replace(/\s+/g, " ").trim(), redactPaths).slice(0, 260),
     commands_run: [...new Set(commandsRun)].slice(0, 25),
     files_touched: [...filesTouched].slice(0, 25),
     tool_count: events.length,
-    error_count: events.filter((e) => e.isError).length,
+    error_count: events.filter((e) => e.status === "failed").length,
     recoveries,
     corrections,
   };
@@ -857,7 +961,7 @@ export function discoverTraceFiles(options?: {
 export function parseTraceFile(entry: TraceFileEntry, redactPaths = true): TraceEpisode | null {
   if (entry.harness === "codex") return parseCodexSession(entry.path, redactPaths);
   // Auto-detect Codex JSONL when scanning a custom --dir.
-  const firstLines = readBoundedLines(entry.path).slice(0, 3);
+  const firstLines = readBoundedLines(entry.path).lines.slice(0, 3);
   if (firstLines.some((l) => l.includes('"session_meta"') || l.includes('"response_item"'))) {
     return parseCodexSession(entry.path, redactPaths);
   }
