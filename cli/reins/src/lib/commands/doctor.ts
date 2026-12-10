@@ -1,271 +1,137 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { readVerifiedDocs } from "../audit/context";
-import { checkWorkflowsForMergeProtection, scanWorkflowsForEnforcement } from "../detection";
-import { findFiles } from "../filesystem";
-import type { DoctorCheck } from "../types";
+import { inspectInstructions } from "../checks/instructions";
+import { inspectMechanical } from "../checks/mechanical";
+import { buildTracesReport } from "../traces/analyzer";
+import { syncTraceIndex } from "../traces/index-store";
+import { canonicalProjectName, matchesTargetRepo } from "../traces/parser";
+import type { DoctorReport, HarnessCheck, HarnessName } from "../types";
 
-function collectDoctorAgentsCheck(targetDir: string): DoctorCheck[] {
-  const agentsMd = join(targetDir, "AGENTS.md");
-  if (!existsSync(agentsMd)) {
-    return [{ check: "AGENTS.md missing", status: "fail", fix: "Run 'reins init .' to create AGENTS.md" }];
-  }
-
-  const lines = readFileSync(agentsMd, "utf-8").split("\n").length;
-  if (lines <= 150) {
-    return [{ check: "AGENTS.md exists and concise", status: "pass", fix: "" }];
-  }
-
-  return [
-    {
-      check: "AGENTS.md too long",
-      status: "warn",
-      fix: `Trim AGENTS.md from ${lines} to ~100 lines. Move details to docs/.`,
-    },
-  ];
+export interface DoctorOptions {
+  path: string;
+  traces?: boolean;
+  limit?: number;
+  harness?: "auto" | HarnessName;
+  traceDir?: string;
+  cachePath?: string;
+  persistCache?: boolean;
 }
 
-function collectDoctorArchitectureCheck(targetDir: string): DoctorCheck[] {
-  if (existsSync(join(targetDir, "ARCHITECTURE.md"))) {
-    return [{ check: "ARCHITECTURE.md exists", status: "pass", fix: "" }];
-  }
+export function buildDoctorReport(options: DoctorOptions): DoctorReport {
+  const targetDir = resolve(options.path);
+  const projectName = canonicalProjectName(targetDir) || basename(targetDir);
+  const tracesEnabled = options.traces !== false;
 
-  return [
-    {
-      check: "ARCHITECTURE.md missing",
-      status: "fail",
-      fix: "Run 'reins init .' to create ARCHITECTURE.md",
-    },
-  ];
-}
+  const checks: HarnessCheck[] = [...inspectInstructions(targetDir), ...inspectMechanical(targetDir)];
 
-function collectDoctorRequiredDocChecks(targetDir: string): DoctorCheck[] {
-  const requiredDocs = [
-    "docs/design-docs/index.md",
-    "docs/design-docs/core-beliefs.md",
-    "docs/product-specs/index.md",
-    "docs/exec-plans/tech-debt-tracker.md",
-    "docs/golden-principles.md",
-  ];
+  let traceSummary: DoctorReport["trace_summary"];
 
-  return requiredDocs.map((doc): DoctorCheck => {
-    if (existsSync(join(targetDir, doc))) {
-      return { check: `${doc} exists`, status: "pass", fix: "" };
-    }
-
-    return {
-      check: `${doc} missing`,
-      status: "fail",
-      fix: "Run 'reins init .' to create missing files",
-    };
-  });
-}
-
-function collectDoctorLinterCheck(targetDir: string): DoctorCheck[] {
-  const linterFiles = [".eslintrc.json", ".eslintrc.js", "eslint.config.js", "eslint.config.mjs", "biome.json"];
-  if (linterFiles.some((file) => existsSync(join(targetDir, file)))) {
-    return [{ check: "Linter configured", status: "pass", fix: "" }];
-  }
-
-  return [
-    {
-      check: "No linter configured",
-      status: "warn",
-      fix: "Add eslint or biome config to enforce architectural constraints",
-    },
-  ];
-}
-
-function collectDoctorCiChecks(targetDir: string): DoctorCheck[] {
-  const doctorCiPaths = [".github/workflows", ".gitlab-ci.yml", "Jenkinsfile"];
-  const hasCiPipeline = doctorCiPaths.some((path) => existsSync(join(targetDir, path)));
-  if (!hasCiPipeline) {
-    return [
-      {
-        check: "No CI pipeline",
-        status: "warn",
-        fix: "Add CI pipeline to enforce golden principles mechanically",
-      },
-    ];
-  }
-
-  const checks: DoctorCheck[] = [{ check: "CI pipeline exists", status: "pass", fix: "" }];
-  const doctorWorkflowDir = join(targetDir, ".github", "workflows");
-  if (!existsSync(doctorWorkflowDir)) return checks;
-
-  const enforcementSteps = scanWorkflowsForEnforcement(doctorWorkflowDir);
-  if (enforcementSteps.length >= 2) {
-    checks.push({ check: `CI enforces ${enforcementSteps.length} quality gates`, status: "pass", fix: "" });
-  } else {
-    checks.push({
-      check: "CI lacks enforcement steps",
-      status: "warn",
-      fix: "Add lint, test, and typecheck steps to CI workflows",
+  if (tracesEnabled) {
+    const { episodes, scanned } = syncTraceIndex({
+      harness: options.harness ?? "auto",
+      sourceDir: options.traceDir,
+      limit: options.limit ?? 200,
+      cachePath: options.cachePath,
+      persist: options.persistCache ?? !options.traceDir,
     });
-  }
 
-  return checks;
-}
+    const repoEpisodes = episodes.filter((ep) => matchesTargetRepo(ep, targetDir));
+    const docPaths = [join(targetDir, "AGENTS.md"), join(targetDir, "CLAUDE.md"), join(targetDir, "README.md")].filter(
+      existsSync,
+    );
 
-function collectDoctorRiskPolicyCheck(targetDir: string): DoctorCheck[] {
-  if (existsSync(join(targetDir, "risk-policy.json"))) {
-    return [{ check: "risk-policy.json exists", status: "pass", fix: "" }];
-  }
+    const traceReport = buildTracesReport({
+      project: projectName,
+      scope: "repo",
+      sessionsScanned: scanned,
+      episodes: repoEpisodes,
+      docPaths,
+      maxItems: 10,
+    });
 
-  return [
-    {
-      check: "No risk-policy.json",
-      status: "warn",
-      fix: "Create risk-policy.json with risk tiers and docs-drift rules",
-    },
-  ];
-}
+    traceSummary = {
+      sessions_matched: traceReport.sessions_matched,
+      verified_recoveries: traceReport.verified_recoveries,
+      verified_corrections: traceReport.verified_corrections,
+      doc_drift_alerts: traceReport.doc_drift_alerts.length,
+    };
 
-function collectDoctorVerificationChecks(targetDir: string): DoctorCheck[] {
-  const verifiedDocs = readVerifiedDocs(targetDir);
-  if (verifiedDocs.length > 0) {
-    return [{ check: `Verification headers in ${verifiedDocs.length} doc(s)`, status: "pass", fix: "" }];
-  }
+    if (traceReport.sessions_matched === 0) {
+      checks.push({
+        code: "traces.none-found",
+        category: "traces",
+        status: "pass",
+        message: "No local Claude Code or Codex traces matched this repository.",
+        fix: "",
+      });
+    } else {
+      for (const alert of traceReport.doc_drift_alerts.slice(0, 5)) {
+        checks.push({
+          code: "traces.doc-drift",
+          category: "traces",
+          path: alert.doc_file,
+          status: "warn",
+          message: `Documented command '${alert.documented_command}' in ${alert.doc_file} ${alert.drift_type === "failed_in_trace" ? "failed" : "was overridden"} in a real session (${alert.evidence.slice(0, 110)}).`,
+          fix: `Update ${alert.doc_file} or add a mechanical check. Observed working fix: ${alert.working_fix.slice(0, 140)}`,
+        });
+      }
 
-  return [
-    {
-      check: "No verification headers in docs",
-      status: "warn",
-      fix: "Add <!-- Verified: YYYY-MM-DD --> headers to key docs for freshness tracking",
-    },
-  ];
-}
+      const verifiedFixes = traceReport.recoveries.filter((r) => r.evidence_state === "verified");
+      for (const rec of verifiedFixes.slice(0, 5)) {
+        checks.push({
+          code: `traces.recurring-fix.${rec.graduation_target}`,
+          category: "traces",
+          status: rec.graduation_target === "local-recall" ? "pass" : "warn",
+          message: `[verified · ${rec.support_sessions} sessions] Recurring ${rec.failed_tool} failure: "${rec.error_signature.slice(0, 120)}"`,
+          fix: `Graduate to ${rec.graduation_target}: ${rec.graduation_reason} Working recovery: ${rec.recovery_input.slice(0, 150)}`,
+        });
+      }
 
-function collectDoctorHierarchicalAgentsCheck(targetDir: string): DoctorCheck[] {
-  const agentsMdFiles = findFiles(targetDir, /^AGENTS\.md$/, 3);
-  if (agentsMdFiles.length >= 2) {
-    return [{ check: `Hierarchical AGENTS.md (${agentsMdFiles.length} files)`, status: "pass", fix: "" }];
-  }
+      const verifiedCorrections = traceReport.corrections.filter((c) => c.evidence_state === "verified");
+      for (const cor of verifiedCorrections.slice(0, 3)) {
+        checks.push({
+          code: "traces.recurring-correction",
+          category: "traces",
+          status: "warn",
+          message: `[verified · ${cor.support_sessions} sessions] Repeated developer correction: "${cor.user_correction.slice(0, 140)}"`,
+          fix: "Encode this preference as a hook/linter rule or a concise 1-line invariant in AGENTS.md.",
+        });
+      }
 
-  return [];
-}
-
-function collectDoctorStructuralLintChecks(targetDir: string): DoctorCheck[] {
-  if (!existsSync(join(targetDir, "scripts"))) return [];
-
-  const structuralScripts = findFiles(join(targetDir, "scripts"), /lint|structure/i, 1);
-  if (structuralScripts.length > 0) {
-    return [{ check: "Structural lint scripts found", status: "pass", fix: "" }];
-  }
-
-  return [
-    {
-      check: "No structural lint scripts",
-      status: "warn",
-      fix: "Add scripts/structural-lint.ts to enforce layer and dependency rules",
-    },
-  ];
-}
-
-function collectDoctorWorkflowConfigCheck(targetDir: string): DoctorCheck[] {
-  const workflowConfigs = ["WORKFLOW.md", "workflow.yml", join(".codex", "WORKFLOW.md")].map((f) => join(targetDir, f));
-  if (workflowConfigs.some(existsSync)) {
-    return [{ check: "Workflow configuration found", status: "pass", fix: "" }];
-  }
-  return [
-    {
-      check: "No workflow configuration",
-      status: "warn",
-      fix: "Create WORKFLOW.md to define agent behavior as a versioned, reviewable artifact",
-    },
-  ];
-}
-
-function collectDoctorSkillsDirectoryCheck(targetDir: string): DoctorCheck[] {
-  const skillsDirs = [".codex/skills", ".claude/commands", ".claude/skills", "skills"].map((d) => join(targetDir, d));
-  const hasNonEmptySkillsDir = skillsDirs.some((d) => {
-    if (!existsSync(d)) return false;
-    try {
-      return readdirSync(d).length > 0;
-    } catch {
-      return false;
+      if (verifiedFixes.length === 0 && traceReport.doc_drift_alerts.length === 0 && verifiedCorrections.length === 0) {
+        checks.push({
+          code: "traces.clean",
+          category: "traces",
+          status: "pass",
+          message: `Scanned ${traceReport.sessions_matched} local session(s); no verified recurring failures or doc drift detected.`,
+          fix: "",
+        });
+      }
     }
-  });
-  if (hasNonEmptySkillsDir) {
-    return [{ check: "Skills/commands directory found", status: "pass", fix: "" }];
   }
-  return [
-    {
-      check: "No skills directory",
-      status: "warn",
-      fix: "Create a skills directory (.codex/skills/ or .claude/commands/) with composable task definitions",
-    },
-  ];
+
+  const passed = checks.filter((c) => c.status === "pass").length;
+  const warnings = checks.filter((c) => c.status === "warn").length;
+  const failed = checks.filter((c) => c.status === "fail").length;
+
+  return {
+    command: "doctor",
+    schema_version: "2.0",
+    project: projectName,
+    target: targetDir,
+    traces_enabled: tracesEnabled,
+    summary: { passed, warnings, failed, total: checks.length },
+    checks,
+    ...(traceSummary ? { trace_summary: traceSummary } : {}),
+  };
 }
 
-function collectDoctorMergeProtectionCheck(targetDir: string): DoctorCheck[] {
-  const hasPRTemplate =
-    existsSync(join(targetDir, ".github", "pull_request_template.md")) ||
-    existsSync(join(targetDir, ".github", "PULL_REQUEST_TEMPLATE.md"));
-  const hasCodeowners =
-    existsSync(join(targetDir, ".github", "CODEOWNERS")) || existsSync(join(targetDir, "CODEOWNERS"));
-  const hasWorkflowProtection = checkWorkflowsForMergeProtection(join(targetDir, ".github", "workflows"));
-
-  const protectionSignals = [hasPRTemplate, hasCodeowners, hasWorkflowProtection].filter(Boolean).length;
-
-  if (protectionSignals >= 2) {
-    return [{ check: "Merge protection artifacts found", status: "pass", fix: "" }];
-  }
-  if (protectionSignals === 1) {
-    return [
-      {
-        check: "Partial merge protection",
-        status: "warn",
-        fix: "Add PR template, CODEOWNERS, or workflow-based branch protection for complete proof-of-work gates",
-      },
-    ];
-  }
-  return [
-    {
-      check: "No merge protection artifacts",
-      status: "warn",
-      fix: "Add .github/pull_request_template.md and CODEOWNERS for proof-of-work validation",
-    },
-  ];
-}
-
-export function runDoctor(targetPath: string): void {
-  const targetDir = resolve(targetPath);
+export function runDoctor(options: DoctorOptions): void {
+  const targetDir = resolve(options.path);
   if (!existsSync(targetDir)) {
     console.error(JSON.stringify({ error: `Directory does not exist: ${targetDir}` }));
     process.exit(1);
   }
-
-  const checks: DoctorCheck[] = [
-    ...collectDoctorAgentsCheck(targetDir),
-    ...collectDoctorArchitectureCheck(targetDir),
-    ...collectDoctorRequiredDocChecks(targetDir),
-    ...collectDoctorLinterCheck(targetDir),
-    ...collectDoctorCiChecks(targetDir),
-    ...collectDoctorRiskPolicyCheck(targetDir),
-    ...collectDoctorVerificationChecks(targetDir),
-    ...collectDoctorHierarchicalAgentsCheck(targetDir),
-    ...collectDoctorStructuralLintChecks(targetDir),
-    ...collectDoctorWorkflowConfigCheck(targetDir),
-    ...collectDoctorSkillsDirectoryCheck(targetDir),
-    ...collectDoctorMergeProtectionCheck(targetDir),
-  ];
-
-  const passed = checks.filter((check) => check.status === "pass").length;
-  const failed = checks.filter((check) => check.status === "fail").length;
-  const warnings = checks.filter((check) => check.status === "warn").length;
-
-  console.log(
-    JSON.stringify(
-      {
-        command: "doctor",
-        project: basename(targetDir),
-        target: targetDir,
-        summary: { passed, failed, warnings, total: checks.length },
-        checks,
-      },
-      null,
-      2,
-    ),
-  );
+  const report = buildDoctorReport(options);
+  console.log(JSON.stringify(report, null, 2));
 }

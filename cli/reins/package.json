@@ -1,7 +1,7 @@
 {
   "name": "reins-cli",
-  "version": "0.1.5",
-  "description": "Scaffold, audit, and evolve projects using the Harness Engineering methodology",
+  "version": "0.2.0",
+  "description": "Evidence-driven harness engineering CLI — lean AGENTS.md checks, hooks & back-pressure, and trace-mined recurring fixes from Claude Code & Codex",
   "type": "module",
   "license": "MIT",
   "author": "Daniel Petro",
@@ -16,14 +16,13 @@
   },
   "keywords": [
     "harness-engineering",
-    "agent-first",
+    "agents-md",
     "ai-coding",
-    "scaffolding",
-    "audit",
-    "maturity-model",
+    "agent-traces",
+    "mcp",
     "developer-tools",
     "claude-code",
-    "openai"
+    "codex"
   ],
   "bin": {
     "reins": "bin/reins.cjs"

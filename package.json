@@ -1,11 +1,11 @@
 {
   "name": "reins",
-  "version": "0.1.5",
-  "description": "Harness Engineering CLI — scaffold, audit, evolve, and doctor agent-readiness",
+  "version": "0.2.0",
+  "description": "Evidence-driven harness engineering CLI — lean AGENTS.md checks, hooks & back-pressure, and trace-mined recurring fixes",
   "scripts": {
     "dev": "cd cli/reins && bun --watch src/index.ts",
     "test": "cd cli/reins && bun test",
-    "audit:self": "cd cli/reins && bun src/index.ts audit ../...",
+    "doctor:self": "cd cli/reins && bun src/index.ts doctor ../.. --no-traces",
     "lint": "bunx @biomejs/biome@1.9.4 check .",
     "typecheck": "cd cli/reins && tsc --noEmit"
   },
