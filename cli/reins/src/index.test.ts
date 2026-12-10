@@ -1,1227 +1,405 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { $ } from "bun";
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { handleMcpRequest } from "./lib/commands/mcp";
+import { classifyGraduation, collapseCorrelatedItems, computeEvidenceMetrics } from "./lib/traces/analyzer";
+import { canonicalProjectName, extractErrorSignature, isIntentEligible, unwrapCodexInput } from "./lib/traces/parser";
 
-const CLI = join(import.meta.dir, "index.ts");
-const TMP = join(import.meta.dir, "..", ".test-fixtures");
-const REPO_ROOT = join(import.meta.dir, "..", "..", "..");
+const CLI_PATH = resolve(import.meta.dir, "index.ts");
+const REPO_ROOT = resolve(import.meta.dir, "../../..");
 
-function tmpDir(name: string): string {
-  const dir = join(TMP, name);
-  mkdirSync(dir, { recursive: true });
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "reins-v2-test-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
   return dir;
 }
 
-async function runCli(args: string): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  try {
-    const proc = Bun.spawn(["bun", CLI, ...args.split(" ")], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const stdout = await new Response(proc.stdout).text();
-    const stderr = await new Response(proc.stderr).text();
-    const exitCode = await proc.exited;
-    return { stdout, stderr, exitCode };
-  } catch {
-    return { stdout: "", stderr: "spawn failed", exitCode: 1 };
-  }
+function runCli(args: string[]): { stdout: string; stderr: string; exitCode: number } {
+  const proc = Bun.spawnSync(["bun", CLI_PATH, ...args], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return {
+    stdout: proc.stdout.toString(),
+    stderr: proc.stderr.toString(),
+    exitCode: proc.exitCode,
+  };
 }
 
-beforeEach(() => {
-  mkdirSync(TMP, { recursive: true });
-});
+function writeClaudeTrace(
+  dir: string,
+  filename: string,
+  opts: {
+    sessionId: string;
+    cwd: string;
+    ts: string;
+    userGoal: string;
+    failedCmd: string;
+    errorText: string;
+    fixCmd: string;
+    fixOutput: string;
+    correction?: string;
+  },
+): void {
+  const lines = [
+    {
+      sessionId: opts.sessionId,
+      cwd: opts.cwd,
+      timestamp: opts.ts,
+      message: { role: "user", content: opts.userGoal },
+    },
+    {
+      sessionId: opts.sessionId,
+      cwd: opts.cwd,
+      timestamp: opts.ts,
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "call_1", name: "Bash", input: { command: opts.failedCmd } }],
+      },
+    },
+    {
+      sessionId: opts.sessionId,
+      cwd: opts.cwd,
+      timestamp: opts.ts,
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "call_1", is_error: true, content: opts.errorText }],
+      },
+    },
+    {
+      sessionId: opts.sessionId,
+      cwd: opts.cwd,
+      timestamp: opts.ts,
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "call_2", name: "Bash", input: { command: opts.fixCmd } }],
+      },
+    },
+    {
+      sessionId: opts.sessionId,
+      cwd: opts.cwd,
+      timestamp: opts.ts,
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "call_2", is_error: false, content: opts.fixOutput }],
+      },
+    },
+  ];
+  if (opts.correction) {
+    lines.push({
+      sessionId: opts.sessionId,
+      cwd: opts.cwd,
+      timestamp: opts.ts,
+      message: { role: "user", content: opts.correction },
+    });
+  }
+  writeFileSync(join(dir, filename), `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`, "utf-8");
+}
 
 afterEach(() => {
-  if (existsSync(TMP)) {
-    rmSync(TMP, { recursive: true, force: true });
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && existsSync(dir)) rmSync(dir, { recursive: true, force: true });
   }
 });
 
-// ─── Init Command ───────────────────────────────────────────────────────────
+describe("reins init (v2 lean)", () => {
+  test("scaffolds concise AGENTS.md and CLAUDE.md symlink without doc-tree bloat", () => {
+    const dir = makeTempDir();
+    writeFileSync(
+      join(dir, "package.json"),
+      JSON.stringify({ scripts: { test: "bun test", lint: "biome check .", typecheck: "tsc --noEmit" } }),
+    );
+    writeFileSync(join(dir, "bun.lock"), "");
 
-describe("reins init", () => {
-  test("creates all expected files in empty directory", async () => {
-    const dir = tmpDir("init-basic");
-    const { stdout, exitCode } = await runCli(`init ${dir}`);
-    expect(exitCode).toBe(0);
-
-    const result = JSON.parse(stdout);
-    expect(result.command).toBe("init");
-    expect(result.created).toContain("AGENTS.md");
-    expect(result.created).toContain("ARCHITECTURE.md");
-    expect(result.created).toContain("docs/golden-principles.md");
-    expect(result.created).toContain("docs/design-docs/index.md");
-    expect(result.created).toContain("docs/design-docs/core-beliefs.md");
-    expect(result.created).toContain("docs/product-specs/index.md");
-    expect(result.created).toContain("docs/exec-plans/tech-debt-tracker.md");
-    expect(result.created).toContain("risk-policy.json");
-
-    // Verify files exist on disk
+    const res = runCli(["init", dir, "--name", "demo-app"]);
+    expect(res.exitCode).toBe(0);
+    const out = JSON.parse(res.stdout);
+    expect(out.schema_version).toBe("2.0");
+    expect(out.created).toContain("AGENTS.md");
     expect(existsSync(join(dir, "AGENTS.md"))).toBe(true);
-    expect(existsSync(join(dir, "ARCHITECTURE.md"))).toBe(true);
-    expect(existsSync(join(dir, "docs", "golden-principles.md"))).toBe(true);
-    expect(existsSync(join(dir, "docs", "design-docs", "index.md"))).toBe(true);
-    expect(existsSync(join(dir, "risk-policy.json"))).toBe(true);
-    expect(existsSync(join(dir, "docs", "exec-plans", "active"))).toBe(true);
-    expect(existsSync(join(dir, "docs", "exec-plans", "completed"))).toBe(true);
-    expect(existsSync(join(dir, "docs", "references"))).toBe(true);
-    expect(existsSync(join(dir, "docs", "generated"))).toBe(true);
-  });
-
-  test("uses custom project name from --name flag", async () => {
-    const dir = tmpDir("init-named");
-    const { stdout } = await runCli(`init ${dir} --name TestProject`);
-    const result = JSON.parse(stdout);
-    expect(result.project).toBe("TestProject");
-
-    const agentsMd = readFileSync(join(dir, "AGENTS.md"), "utf-8");
-    expect(agentsMd).toContain("TestProject");
-  });
-
-  test("refuses to overwrite without --force", async () => {
-    const dir = tmpDir("init-noforce");
-    writeFileSync(join(dir, "AGENTS.md"), "existing content");
-
-    const { stderr, exitCode } = await runCli(`init ${dir}`);
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("already exists");
-
-    // Original file untouched
-    expect(readFileSync(join(dir, "AGENTS.md"), "utf-8")).toBe("existing content");
-  });
-
-  test("overwrites with --force flag", async () => {
-    const dir = tmpDir("init-force");
-    writeFileSync(join(dir, "AGENTS.md"), "old content");
-
-    const { exitCode } = await runCli(`init ${dir} --force`);
-    expect(exitCode).toBe(0);
+    expect(lstatSync(join(dir, "CLAUDE.md")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(dir, "docs"))).toBe(false);
+    expect(existsSync(join(dir, "risk-policy.json"))).toBe(false);
 
     const content = readFileSync(join(dir, "AGENTS.md"), "utf-8");
-    expect(content).not.toBe("old content");
-    expect(content).toContain("# AGENTS.md");
+    expect(content).toContain("# demo-app");
+    expect(content).toContain("bun test");
+    expect(content.split("\n").length).toBeLessThan(40);
   });
 
-  test("fails on nonexistent directory", async () => {
-    const { stderr, exitCode } = await runCli(`init ${TMP}/does-not-exist`);
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("does not exist");
-  });
+  test("refuses to overwrite without --force and overwrites with --force", () => {
+    const dir = makeTempDir();
+    writeFileSync(join(dir, "AGENTS.md"), "# custom\n");
+    const first = runCli(["init", dir, "--no-claude-link"]);
+    expect(first.exitCode).toBe(0);
+    expect(JSON.parse(first.stdout).skipped).toContain("AGENTS.md");
+    expect(readFileSync(join(dir, "AGENTS.md"), "utf-8")).toBe("# custom\n");
 
-  test("scaffolds agent-factory automation pack when requested", async () => {
-    const dir = tmpDir("init-agent-factory-pack");
-    const { stdout, exitCode } = await runCli(`init ${dir} --pack agent-factory`);
-    expect(exitCode).toBe(0);
-
-    const result = JSON.parse(stdout);
-    expect(result.automation_pack).toBe("agent-factory");
-    expect(result.created).toContain("scripts/lint-structure.mjs");
-    expect(result.created).toContain("scripts/doc-gardener.mjs");
-    expect(result.created).toContain("scripts/check-changed-doc-freshness.mjs");
-    expect(result.created).toContain("scripts/pr-review.mjs");
-    expect(result.created).toContain(".github/workflows/risk-policy-gate.yml");
-    expect(result.created).toContain(".github/workflows/pr-review-bot.yml");
-    expect(result.created).toContain(".github/workflows/structural-lint.yml");
-
-    expect(existsSync(join(dir, "scripts", "lint-structure.mjs"))).toBe(true);
-    expect(existsSync(join(dir, "scripts", "doc-gardener.mjs"))).toBe(true);
-    expect(existsSync(join(dir, ".github", "workflows", "risk-policy-gate.yml"))).toBe(true);
-
-    const riskPolicy = JSON.parse(readFileSync(join(dir, "risk-policy.json"), "utf-8"));
-    expect(riskPolicy).toHaveProperty("riskTierRules");
-    expect(riskPolicy).toHaveProperty("mergePolicy");
-    expect(riskPolicy.riskTierRules.high).toEqual(
-      expect.arrayContaining(["src/security", "src/auth", ".github/workflows"]),
-    );
-    expect(riskPolicy.docsDriftRules.watchPaths).toEqual(
-      expect.arrayContaining(["src", "scripts", ".github/workflows"]),
-    );
-  });
-
-  test("auto pack stays base scaffold when stack signals are insufficient", async () => {
-    const dir = tmpDir("init-auto-pack-none");
-    const { stdout, exitCode } = await runCli(`init ${dir} --pack auto`);
-    expect(exitCode).toBe(0);
-
-    const result = JSON.parse(stdout);
-    expect(result.requested_automation_pack).toBe("auto");
-    expect(result.automation_pack).toBeNull();
-    expect(result.automation_pack_reason).toContain("Insufficient stack signals");
-    expect(existsSync(join(dir, "scripts", "lint-structure.mjs"))).toBe(false);
-  });
-
-  test("auto pack selects agent-factory for Node/JS projects", async () => {
-    const dir = tmpDir("init-auto-pack-node");
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "sample", scripts: { dev: "node index.js" } }));
-
-    const { stdout, exitCode } = await runCli(`init ${dir} --pack auto`);
-    expect(exitCode).toBe(0);
-
-    const result = JSON.parse(stdout);
-    expect(result.requested_automation_pack).toBe("auto");
-    expect(result.automation_pack).toBe("agent-factory");
-    expect(result.automation_pack_reason).toContain("Detected package.json");
-    expect(existsSync(join(dir, "scripts", "lint-structure.mjs"))).toBe(true);
-  });
-
-  test("rejects unknown automation packs", async () => {
-    const dir = tmpDir("init-unknown-pack");
-    const { stderr, exitCode } = await runCli(`init ${dir} --pack unknown-pack`);
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("Unknown automation pack");
+    const second = runCli(["init", dir, "--force", "--no-claude-link"]);
+    expect(second.exitCode).toBe(0);
+    expect(JSON.parse(second.stdout).created).toContain("AGENTS.md");
   });
 });
 
-// ─── Audit Command ──────────────────────────────────────────────────────────
+describe("reins doctor (static instructions + mechanical checks)", () => {
+  test("fails when root AGENTS.md is missing and detects broken local links", () => {
+    const empty = makeTempDir();
+    const res1 = runCli(["doctor", empty, "--no-traces"]);
+    expect(res1.exitCode).toBe(0);
+    const doc1 = JSON.parse(res1.stdout);
+    expect(
+      doc1.checks.some(
+        (c: { code: string; status: string }) => c.code === "instructions.root-missing" && c.status === "fail",
+      ),
+    ).toBe(true);
 
-describe("reins audit", () => {
-  test("scores an empty directory as L0: Manual", async () => {
-    const dir = tmpDir("audit-empty");
-    const { stdout, exitCode } = await runCli(`audit ${dir}`);
-    expect(exitCode).toBe(0);
-
-    const result = JSON.parse(stdout);
-    expect(result.total_score).toBe(0);
-    expect(result.max_score).toBe(24);
-    expect(result.maturity_level).toBe("L0: Manual");
-    expect(result.scores.repository_knowledge.score).toBe(0);
-    expect(result.scores.architecture_enforcement.score).toBe(0);
+    writeFileSync(join(empty, "AGENTS.md"), "# Demo\nSee [Missing Doc](docs/missing.md) and [Valid](README.md).\n");
+    writeFileSync(join(empty, "README.md"), "# Readme\n");
+    const res2 = runCli(["doctor", empty, "--no-traces"]);
+    const doc2 = JSON.parse(res2.stdout);
+    expect(
+      doc2.checks.some(
+        (c: { code: string; status: string }) => c.code === "instructions.link-broken" && c.status === "fail",
+      ),
+    ).toBe(true);
   });
 
-  test("scores a fully scaffolded directory correctly", async () => {
-    const dir = tmpDir("audit-scaffolded");
-
-    // First init, then audit
-    await runCli(`init ${dir}`);
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    // Repository Knowledge: AGENTS.md (+1), design-docs with index (+1), exec-plans (+1) = 3
-    expect(result.scores.repository_knowledge.score).toBe(3);
-
-    // Architecture Enforcement: ARCHITECTURE.md+dep-rules combined (+1), no linter (0), no enforcement evidence (0) = 1
-    expect(result.scores.architecture_enforcement.score).toBe(1);
-
-    // Golden Principles: golden-principles.md (+1), no CI (0), tech-debt-tracker (+1) = 2
-    expect(result.scores.golden_principles.score).toBe(2);
-
-    // Garbage Collection: tech-debt tracked (+1), doc-gardening index with verification (+1), quality grades in ARCHITECTURE.md (+1) = 3
-    expect(result.scores.garbage_collection.score).toBe(3);
-
-    // Total should be at least L1
-    expect(result.total_score).toBeGreaterThanOrEqual(5);
-    expect(result.maturity_level).toMatch(/L1|L2/);
-  });
-
-  test("detects AGENTS.md that is too long", async () => {
-    const dir = tmpDir("audit-long-agents");
-    const longContent = Array(200).fill("line").join("\n");
-    writeFileSync(join(dir, "AGENTS.md"), longContent);
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    // AGENTS.md exists but too long — should NOT get the point
-    expect(result.scores.repository_knowledge.score).toBe(0);
-    expect(result.scores.repository_knowledge.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("too long")]),
-    );
-  });
-
-  test("detects linter configuration", async () => {
-    const dir = tmpDir("audit-linter");
+  test("checks CLAUDE.md parity, hooks, back-pressure, MCP bloat, and custom checks", () => {
+    const dir = makeTempDir();
+    writeFileSync(join(dir, "AGENTS.md"), "# Healthy Repo\nRun `bun test`.\n");
+    symlinkSync("AGENTS.md", join(dir, "CLAUDE.md"));
     writeFileSync(join(dir, "biome.json"), "{}");
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.architecture_enforcement.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Linter configuration found")]),
-    );
-  });
-
-  test("detects lean dependencies", async () => {
-    const dir = tmpDir("audit-deps");
     writeFileSync(
       join(dir, "package.json"),
-      JSON.stringify({ scripts: { dev: "next dev" }, dependencies: { react: "^18" } }),
+      JSON.stringify({ scripts: { test: "bun test", typecheck: "tsc --noEmit" } }),
+    );
+    mkdirSync(join(dir, ".claude"), { recursive: true });
+    writeFileSync(join(dir, ".claude", "settings.json"), JSON.stringify({ hooks: { PreToolUse: [] } }));
+    const mcpServers: Record<string, object> = {};
+    for (let i = 0; i < 12; i++) mcpServers[`srv-${i}`] = {};
+    writeFileSync(join(dir, ".claude", "mcp.json"), JSON.stringify({ mcpServers }));
+    mkdirSync(join(dir, ".reins"), { recursive: true });
+    writeFileSync(
+      join(dir, ".reins", "custom-checks.json"),
+      JSON.stringify({ checks: [{ name: "has-biome", type: "file-exists", path: "biome.json" }] }),
     );
 
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    // Bootable (+1) + lean deps (+1) = 2
-    expect(result.scores.agent_legibility.score).toBe(2);
-  });
-
-  test("returns correct maturity levels at boundaries", async () => {
-    // We can't easily control exact scores, but we can verify the audit structure
-    const dir = tmpDir("audit-structure");
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result).toHaveProperty("project");
-    expect(result).toHaveProperty("timestamp");
-    expect(result).toHaveProperty("scores");
-    expect(result).toHaveProperty("total_score");
-    expect(result).toHaveProperty("max_score");
-    expect(result).toHaveProperty("maturity_level");
-    expect(result).toHaveProperty("recommendations");
-    expect(result.max_score).toBe(24);
-  });
-
-  test("fails on nonexistent directory", async () => {
-    const { stderr, exitCode } = await runCli(`audit ${TMP}/nope`);
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("does not exist");
+    const res = runCli(["doctor", dir, "--no-traces"]);
+    expect(res.exitCode).toBe(0);
+    const doc = JSON.parse(res.stdout);
+    const codes = new Map(doc.checks.map((c: { code: string; status: string }) => [c.code, c.status]));
+    expect(codes.get("instructions.concise")).toBe("pass");
+    expect(codes.get("instructions.adapter-sync")).toBe("pass");
+    expect(codes.get("mechanical.linter")).toBe("pass");
+    expect(codes.get("mechanical.back-pressure")).toBe("pass");
+    expect(codes.get("mechanical.hooks")).toBe("pass");
+    expect(codes.get("mechanical.mcp-bloat")).toBe("warn");
+    expect(codes.get("custom.has-biome")).toBe("pass");
   });
 });
 
-// ─── Doctor Command ─────────────────────────────────────────────────────────
-
-describe("reins doctor", () => {
-  test("reports all failures for empty directory", async () => {
-    const dir = tmpDir("doctor-empty");
-    const { stdout, exitCode } = await runCli(`doctor ${dir}`);
-    expect(exitCode).toBe(0);
-
-    const result = JSON.parse(stdout);
-    expect(result.command).toBe("doctor");
-    expect(result.summary.failed).toBeGreaterThan(0);
-    expect(result.checks.some((c: { status: string }) => c.status === "fail")).toBe(true);
-  });
-
-  test("reports all passes for scaffolded directory", async () => {
-    const dir = tmpDir("doctor-scaffolded");
-    await runCli(`init ${dir}`);
-
-    const { stdout } = await runCli(`doctor ${dir}`);
-    const result = JSON.parse(stdout);
-
-    // All reins-created files should pass
-    expect(result.summary.failed).toBe(0);
-    // Linter and CI will be warnings (not created by init)
-    expect(result.summary.warnings).toBeGreaterThanOrEqual(0);
-    const riskCheck = result.checks.find((c: { check: string }) => c.check.includes("risk-policy"));
-    expect(riskCheck?.status).toBe("pass");
-  });
-
-  test("provides actionable fix instructions", async () => {
-    const dir = tmpDir("doctor-fixes");
-    const { stdout } = await runCli(`doctor ${dir}`);
-    const result = JSON.parse(stdout);
-
-    const failedChecks = result.checks.filter((c: { status: string }) => c.status === "fail");
-    for (const check of failedChecks) {
-      expect(check.fix).toBeTruthy();
-      expect(check.fix.length).toBeGreaterThan(0);
-    }
-  });
-});
-
-// ─── Evolve Command ─────────────────────────────────────────────────────────
-
-describe("reins evolve", () => {
-  test("shows L0 → L1 path for empty directory", async () => {
-    const dir = tmpDir("evolve-empty");
-    const { stdout, exitCode } = await runCli(`evolve ${dir}`);
-    expect(exitCode).toBe(0);
-
-    const result = JSON.parse(stdout);
-    expect(result.command).toBe("evolve");
-    expect(result.current_level).toBe("L0: Manual");
-    expect(result.next_level).toBe("L1: Inloop");
-    expect(result.steps.length).toBe(5);
-    expect(result.success_criteria).toBeTruthy();
-    expect(result.weakest_dimensions).toBeDefined();
-  });
-
-  test("shows L1 → L2 path for scaffolded directory", async () => {
-    const dir = tmpDir("evolve-scaffolded");
-    await runCli(`init ${dir}`);
-
-    const { stdout } = await runCli(`evolve ${dir}`);
-    const result = JSON.parse(stdout);
-
-    // After init, should be at least L1
-    expect(result.current_level).toMatch(/L1|L2/);
-    if (result.current_level.startsWith("L1")) {
-      expect(result.next_level).toBe("L2: Guided Outloop");
-    }
-  });
-
-  test("includes weakest dimensions analysis", async () => {
-    const dir = tmpDir("evolve-weakest");
-    const { stdout } = await runCli(`evolve ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.weakest_dimensions).toBeInstanceOf(Array);
-    expect(result.weakest_dimensions.length).toBeGreaterThan(0);
-    expect(result.weakest_dimensions[0]).toHaveProperty("dimension");
-    expect(result.weakest_dimensions[0]).toHaveProperty("score");
-    expect(result.weakest_dimensions[0]).toHaveProperty("findings");
-  });
-
-  test("recommends agent-factory pack when project is compatible and pack is missing", async () => {
-    const dir = tmpDir("evolve-pack-recommendation");
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "sample", scripts: { dev: "node index.js" } }));
-    await runCli(`init ${dir}`);
-
-    const { stdout } = await runCli(`evolve ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.pack_recommendation?.recommended).toBe("agent-factory");
-    expect(result.steps).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ action: expect.stringContaining("agent-factory automation pack") }),
-      ]),
+describe("trace heuristics & parser fixes", () => {
+  test("rolls up T3, Codex, and Conductor worktree paths to canonical repo name", () => {
+    expect(canonicalProjectName("/Users/dev/.t3/worktrees/agent-friends/t3-b653eda1-6461c3bb2c88ffb7")).toBe(
+      "agent-friends",
     );
+    expect(canonicalProjectName("/Users/dev/.codex/worktrees/99ab/agent-friends")).toBe("agent-friends");
+    expect(canonicalProjectName("/Users/dev/conductor/workspaces/selftune-cloud-app/moscow")).toBe(
+      "selftune-cloud-app",
+    );
+    expect(canonicalProjectName("/Users/dev/Documents/GitHub/reins")).toBe("reins");
   });
 
-  test("applies recommended agent-factory pack during evolve --apply", async () => {
-    const dir = tmpDir("evolve-pack-apply");
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "sample", scripts: { dev: "node index.js" } }));
-    await runCli(`init ${dir}`);
-
-    const { stdout, exitCode } = await runCli(`evolve ${dir} --apply`);
-    expect(exitCode).toBe(0);
-
-    const result = JSON.parse(stdout);
-    expect(result.pack_recommendation?.recommended).toBe("agent-factory");
-    expect(existsSync(join(dir, "scripts", "lint-structure.mjs"))).toBe(true);
-    expect(existsSync(join(dir, ".github", "workflows", "risk-policy-gate.yml"))).toBe(true);
+  test("extracts real error signatures and rejects bare generic exit codes", () => {
+    expect(extractErrorSignature("Exit code 1")).toBeNull();
+    expect(extractErrorSignature("Script error:")).toBeNull();
+    expect(
+      extractErrorSignature(
+        JSON.stringify({
+          exit_code: 1,
+          output: "Warning: truncated output\nError: Cannot find module './mcp-connection.cjs'\n",
+        }),
+      ),
+    ).toBe("Error: Cannot find module './mcp-connection.cjs'");
   });
 
-  test("applies base scaffold during evolve --apply even when AGENTS.md already exists", async () => {
-    const dir = tmpDir("evolve-apply-existing-agents");
-    writeFileSync(join(dir, "AGENTS.md"), "# AGENTS.md\n\nExisting hand-written agent guide.");
-
-    const { stdout, exitCode } = await runCli(`evolve ${dir} --apply`);
-    expect(exitCode).toBe(0);
-
-    const evolveJsonStart = stdout.lastIndexOf('{\n  "command": "evolve"');
-    expect(evolveJsonStart).toBeGreaterThanOrEqual(0);
-    const result = JSON.parse(stdout.slice(evolveJsonStart));
-    expect(result.applied).toEqual(expect.arrayContaining([expect.stringContaining("Ran 'reins init'")]));
-    expect(existsSync(join(dir, "ARCHITECTURE.md"))).toBe(true);
-    expect(existsSync(join(dir, "docs", "design-docs", "index.md"))).toBe(true);
-    expect(existsSync(join(dir, "docs", "exec-plans", "tech-debt-tracker.md"))).toBe(true);
+  test("unwraps Codex JS-repl exec_command wrappers", () => {
+    expect(
+      unwrapCodexInput('text(await tools.exec_command({cmd:"npm run build:electron && npm run check:mcp"}))'),
+    ).toBe("npm run build:electron && npm run check:mcp");
+    expect(unwrapCodexInput("text(await tools.exec_command({cmd:`git status --short`}))")).toBe("git status --short");
   });
 
-  test("returns JSON error when base scaffolding fails during evolve --apply", async () => {
-    const dir = tmpDir("evolve-apply-init-failure");
-    writeFileSync(join(dir, "AGENTS.md"), "# AGENTS.md\n\nExisting hand-written agent guide.");
-    writeFileSync(join(dir, "docs"), "this blocks docs/ directory creation");
-
-    const { stderr, exitCode } = await runCli(`evolve ${dir} --apply`);
-    expect(exitCode).toBe(1);
-
-    const error = JSON.parse(stderr.trim());
-    expect(error.error).toContain("Scaffolding failed");
+  test("filters fluff, inter-agent relays, channel wrappers, and synthetic tests", () => {
+    expect(isIntentEligible("lgtm")).toBe(false);
+    expect(isIntentEligible("yes")).toBe(false);
+    expect(isIntentEligible('[T3 Code: the agent in T3 thread "abc" sent this message, not the user.] FYI')).toBe(
+      false,
+    );
+    expect(isIntentEligible('<channel source="heyagents">Synthetic test</channel>')).toBe(false);
+    expect(isIntentEligible("# Response annotations: do not use unstructured labels")).toBe(false);
+    expect(isIntentEligible("Synthetic session visibility test. Do not call tools.")).toBe(false);
+    expect(isIntentEligible("Don't run vitest directly, always run npm run verify instead")).toBe(true);
   });
 
-  test("returns JSON error when pack scaffolding fails during evolve --apply", async () => {
-    const dir = tmpDir("evolve-apply-pack-failure");
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "sample", scripts: { dev: "node index.js" } }));
-    await runCli(`init ${dir}`);
-    writeFileSync(join(dir, ".github"), "this blocks .github/workflows directory creation");
+  test("collapses 5-minute retry bursts and computes verified vs exploratory confidence", () => {
+    const items = [
+      { session_id: "s1", project: "app", timestamp: "2026-12-01T10:00:00Z", sig: "err" },
+      { session_id: "s2", project: "app", timestamp: "2026-12-01T10:02:00Z", sig: "err" }, // within 5 min -> collapsed
+      { session_id: "s3", project: "app", timestamp: "2026-12-01T12:00:00Z", sig: "err" }, // independent -> kept
+    ];
+    const kept = collapseCorrelatedItems(items, (i) => i.sig);
+    expect(kept.length).toBe(2);
+    expect(computeEvidenceMetrics(1, 1).evidence_state).toBe("exploratory");
+    expect(computeEvidenceMetrics(2, 1).evidence_state).toBe("verified");
+  });
 
-    const { stderr, exitCode } = await runCli(`evolve ${dir} --apply`);
-    expect(exitCode).toBe(1);
-
-    const error = JSON.parse(stderr.trim());
-    expect(error.error).toContain("Pack scaffolding failed");
+  test("classifies graduation targets (hook-or-script vs local-recall vs agents-md)", () => {
+    const base = {
+      arc_id: "1",
+      session_id: "s1",
+      harness: "claude-code" as const,
+      project: "app",
+      timestamp: "2026-12-01T10:00:00Z",
+      failed_tool: "Bash",
+      failed_input: "npm run check:mcp",
+      error_signature: "Error: Cannot find module './mcp-connection.cjs'",
+      recovery_tool: "Bash",
+      recovery_input: "npm run build:electron && npm run check:mcp",
+      recovery_outcome: "ok",
+    };
+    expect(classifyGraduation(base).target).toBe("hook-or-script");
+    expect(
+      classifyGraduation({
+        ...base,
+        error_signature: "fatal: the remote end hung up unexpectedly",
+        recovery_input: "git -c http.postBuffer=524288000 push",
+      }).target,
+    ).toBe("local-recall");
   });
 });
 
-// ─── New Audit Checks ───────────────────────────────────────────────────────
+describe("reins traces, doctor --traces, recall, and mcp end-to-end", () => {
+  test("rolls up worktree traces into repo doctor, traces --as-skill, recall, and MCP", () => {
+    const repoDir = makeTempDir("demo-repo-");
+    const repoName = repoDir.split("/").pop() ?? "demo-repo";
+    const traceDir = makeTempDir("demo-traces-");
+    const cachePath = join(makeTempDir("demo-cache-"), "trace-index.json");
 
-describe("D1: Repository Knowledge — new signals", () => {
-  test("detects hierarchical AGENTS.md files", async () => {
-    const dir = tmpDir("d1-hierarchical");
-    writeFileSync(join(dir, "AGENTS.md"), "# Root AGENTS.md\nShort.");
-    mkdirSync(join(dir, "packages", "core"), { recursive: true });
-    writeFileSync(join(dir, "packages", "core", "AGENTS.md"), "# Core AGENTS.md");
+    writeFileSync(join(repoDir, "AGENTS.md"), "# Demo Repo\nRun `npm run check:mcp` before merging.\n");
 
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
+    // Two independent worktree sessions hitting the same error > 1 hour apart.
+    writeClaudeTrace(traceDir, "session-1.jsonl", {
+      sessionId: "sess-1",
+      cwd: `/Users/dev/.t3/worktrees/${repoName}/t3-worktree-aaa`,
+      ts: "2026-12-05T10:00:00Z",
+      userGoal: "Verify MCP schema generation in desktop app",
+      failedCmd: "npm run check:mcp",
+      errorText: "Error: Cannot find module './mcp-connection.cjs'",
+      fixCmd: "npm run build:electron && npm run check:mcp",
+      fixOutput: "check:mcp passed",
+      correction: "Don't run npm run check:mcp without building electron first",
+    });
+    writeClaudeTrace(traceDir, "session-2.jsonl", {
+      sessionId: "sess-2",
+      cwd: `/Users/dev/.t3/worktrees/${repoName}/t3-worktree-bbb`,
+      ts: "2026-12-06T12:00:00Z",
+      userGoal: "Check MCP changes on branch",
+      failedCmd: "npm run check:mcp",
+      errorText: "Error: Cannot find module './mcp-connection.cjs'",
+      fixCmd: "npm run build:electron && npm run check:mcp",
+      fixOutput: "check:mcp passed",
+    });
 
-    expect(result.scores.repository_knowledge.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Hierarchical AGENTS.md detected (2 files)")]),
+    // 1. `reins traces` rolls up both worktrees and flags doc drift + verified hook-or-script graduation.
+    const tracesRes = runCli(["traces", repoDir, "--dir", traceDir, "--cache", cachePath]);
+    expect(tracesRes.exitCode).toBe(0);
+    const report = JSON.parse(tracesRes.stdout);
+    expect(report.sessions_matched).toBe(2);
+    expect(report.verified_recoveries).toBe(1);
+    expect(report.recoveries[0].evidence_state).toBe("verified");
+    expect(report.recoveries[0].graduation_target).toBe("hook-or-script");
+    expect(report.doc_drift_alerts.length).toBeGreaterThanOrEqual(1);
+
+    // 2. `reins traces --as-skill` emits YAML frontmatter SKILL.md.
+    const skillRes = runCli(["traces", repoDir, "--dir", traceDir, "--as-skill", "demo-ops"]);
+    expect(skillRes.exitCode).toBe(0);
+    expect(skillRes.stdout).toContain("name: demo-ops");
+    expect(skillRes.stdout).toContain("graduate→`hook-or-script`");
+
+    // 3. `reins doctor` surfaces trace evidence alongside static checks.
+    const doctorRes = runCli(["doctor", repoDir, "--dir", traceDir, "--cache", cachePath]);
+    expect(doctorRes.exitCode).toBe(0);
+    const doc = JSON.parse(doctorRes.stdout);
+    expect(doc.trace_summary.sessions_matched).toBe(2);
+    expect(doc.trace_summary.verified_recoveries).toBe(1);
+    expect(doc.checks.some((c: { code: string }) => c.code === "traces.recurring-fix.hook-or-script")).toBe(true);
+    expect(doc.checks.some((c: { code: string }) => c.code === "traces.doc-drift")).toBe(true);
+
+    // 4. `reins recall` retrieves the verified fix via BM25.
+    const recallRes = runCli(["recall", "Cannot find module mcp-connection.cjs", "--dir", traceDir, "--kind", "fixes"]);
+    expect(recallRes.exitCode).toBe(0);
+    const recalled = JSON.parse(recallRes.stdout);
+    expect(recalled.error_fixes.length).toBe(1);
+    expect(recalled.error_fixes[0].recovery_input).toContain("npm run build:electron");
+
+    // 5. MCP JSON-RPC handler answers initialize, tools/list, and reins_recall_fix.
+    const initResp = handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "initialize" }, { traceDir });
+    expect((initResp?.result as { serverInfo?: { name?: string } })?.serverInfo?.name).toBe("reins");
+
+    const callResp = handleMcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "reins_recall_fix", arguments: { error_text: "Cannot find module mcp-connection.cjs" } },
+      },
+      { traceDir },
     );
-  });
-
-  test("detects verification headers in docs", async () => {
-    const dir = tmpDir("d1-verified");
-    mkdirSync(join(dir, "docs"), { recursive: true });
-    writeFileSync(join(dir, "docs", "api.md"), "# API\n<!-- Verified: 2026-01-15 -->\nContent here.");
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.repository_knowledge.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Verification headers found in 1 doc(s)")]),
-    );
-  });
-
-  test("counts design decisions from index table rows", async () => {
-    const dir = tmpDir("d1-decisions");
-    mkdirSync(join(dir, "docs", "design-docs"), { recursive: true });
-    writeFileSync(
-      join(dir, "docs", "design-docs", "index.md"),
-      "# Design Docs Index\n| Doc | Status | Verified | Owner |\n|-----|--------|----------|-------|\n| auth.md | Current | 2026-01 | Team |\n| api.md | Current | 2026-01 | Team |\n| db.md | Draft | 2026-01 | Team |\n",
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.repository_knowledge.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("3 design decisions documented")]),
-    );
-  });
-
-  test("does not report design decisions when fewer than 3", async () => {
-    const dir = tmpDir("d1-few-decisions");
-    mkdirSync(join(dir, "docs", "design-docs"), { recursive: true });
-    writeFileSync(
-      join(dir, "docs", "design-docs", "index.md"),
-      "# Design Docs\n| Doc | Status |\n|-----|--------|\n| one.md | Current |\n",
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    const decisionFindings = result.scores.repository_knowledge.findings.filter((f: string) =>
-      f.includes("design decisions documented"),
-    );
-    expect(decisionFindings.length).toBe(0);
-  });
-});
-
-describe("D2: Architecture Enforcement — new scoring", () => {
-  test("combined check: ARCHITECTURE.md without dep rules scores 0", async () => {
-    const dir = tmpDir("d2-no-deps");
-    writeFileSync(join(dir, "ARCHITECTURE.md"), "# Architecture\n\nSome content without rules.");
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.architecture_enforcement.score).toBe(0);
-    expect(result.scores.architecture_enforcement.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("lacks dependency direction rules")]),
-    );
-  });
-
-  test("combined check: ARCHITECTURE.md with dep rules scores 1", async () => {
-    const dir = tmpDir("d2-with-deps");
-    writeFileSync(join(dir, "ARCHITECTURE.md"), "# Architecture\n\nDependencies flow forward only.");
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.architecture_enforcement.score).toBe(1);
-    expect(result.scores.architecture_enforcement.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("dependency direction rules")]),
-    );
-  });
-
-  test("linter with architectural keywords gets deeper finding", async () => {
-    const dir = tmpDir("d2-linter-deep");
-    writeFileSync(join(dir, "eslint.config.js"), `export default { rules: { "no-restricted-imports": ["error"] } };`);
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.architecture_enforcement.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("architectural enforcement")]),
-    );
-  });
-
-  test("structural lint script counts as linter depth", async () => {
-    const dir = tmpDir("d2-struct-lint");
-    writeFileSync(join(dir, "biome.json"), "{}");
-    mkdirSync(join(dir, "scripts"), { recursive: true });
-    writeFileSync(join(dir, "scripts", "structural-lint.ts"), "// lint script");
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.architecture_enforcement.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("architectural enforcement")]),
-    );
-  });
-
-  test("enforcement evidence with 2+ signals scores +1", async () => {
-    const dir = tmpDir("d2-enforcement");
-    writeFileSync(join(dir, "risk-policy.json"), '{"tiers": ["low","medium","high"]}');
-    mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
-    writeFileSync(
-      join(dir, ".github", "workflows", "ci.yml"),
-      "name: CI\njobs:\n  test:\n    run: bun test\n  lint:\n    run: bun lint\n",
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.architecture_enforcement.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Enforcement evidence detected")]),
-    );
-  });
-
-  test("partial enforcement evidence (1 signal) does not score", async () => {
-    const dir = tmpDir("d2-partial");
-    writeFileSync(join(dir, "risk-policy.json"), '{"tiers": []}');
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.architecture_enforcement.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Partial enforcement evidence")]),
-    );
+    const contentText = (callResp?.result as { content?: Array<{ text?: string }> })?.content?.[0]?.text ?? "[]";
+    const parsedHits = JSON.parse(contentText);
+    expect(parsedHits[0].recovery_input).toContain("npm run build:electron");
   });
 });
 
-describe("D3: Agent Legibility — monorepo and observability", () => {
-  test("detects monorepo workspace bootable app", async () => {
-    const dir = tmpDir("d3-monorepo");
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
-    mkdirSync(join(dir, "packages", "web"), { recursive: true });
-    writeFileSync(
-      join(dir, "packages", "web", "package.json"),
-      JSON.stringify({ scripts: { dev: "next dev" }, dependencies: { react: "^18" } }),
-    );
+describe("reins CLI basics & docs contract", () => {
+  test("help and unknown commands behave deterministically", () => {
+    const help = runCli(["--help"]);
+    expect(help.exitCode).toBe(0);
+    expect(help.stdout).toContain("doctor [path]");
+    expect(help.stdout).toContain("traces [path]");
+    expect(help.stdout).toContain("recall <query>");
+    expect(help.stdout).toContain("mcp");
 
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_legibility.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Monorepo detected")]),
-    );
-    expect(result.scores.agent_legibility.score).toBeGreaterThanOrEqual(1);
+    const unknown = runCli(["nonexistent"]);
+    expect(unknown.exitCode).toBe(1);
+    expect(JSON.parse(unknown.stderr).error).toContain("Unknown command");
   });
 
-  test("detects vercel.json as modern observability", async () => {
-    const dir = tmpDir("d3-vercel");
-    writeFileSync(join(dir, "vercel.json"), '{"framework": "nextjs"}');
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_legibility.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Observability configuration found")]),
-    );
-  });
-
-  test("detects sentry dependency as modern observability", async () => {
-    const dir = tmpDir("d3-sentry");
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ dependencies: { "@sentry/nextjs": "^7" } }));
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_legibility.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Observability configuration found")]),
-    );
-  });
-
-  test("monorepo averages workspace dependencies", async () => {
-    const dir = tmpDir("d3-mono-deps");
-    writeFileSync(
-      join(dir, "package.json"),
-      JSON.stringify({ workspaces: ["packages/*"], dependencies: { turbo: "^1" } }),
-    );
-    mkdirSync(join(dir, "packages", "api"), { recursive: true });
-    writeFileSync(
-      join(dir, "packages", "api", "package.json"),
-      JSON.stringify({ dependencies: { express: "^4", zod: "^3" } }),
-    );
-    mkdirSync(join(dir, "packages", "web"), { recursive: true });
-    writeFileSync(
-      join(dir, "packages", "web", "package.json"),
-      JSON.stringify({ dependencies: { react: "^18", next: "^14" } }),
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    // avg 2 deps per workspace < 30, should get +1
-    expect(result.scores.agent_legibility.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Lean workspace dependencies")]),
-    );
-  });
-
-  test("monorepo with unreadable workspace package.json does not award dependency point", async () => {
-    const dir = tmpDir("d3-mono-unreadable-pkg");
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
-    mkdirSync(join(dir, "packages", "broken"), { recursive: true });
-    writeFileSync(join(dir, "packages", "broken", "package.json"), "{ invalid json");
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_legibility.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("No readable workspace package.json files")]),
-    );
-    expect(result.scores.agent_legibility.findings).not.toEqual(
-      expect.arrayContaining([expect.stringContaining("Lean workspace dependencies")]),
-    );
-  });
-
-  test("CLI repos can satisfy observability via diagnosability signals", async () => {
-    const dir = tmpDir("d3-cli-diagnosability");
-    writeFileSync(
-      join(dir, "package.json"),
-      JSON.stringify({
-        name: "example-cli",
-        bin: { "example-cli": "bin/example-cli.js" },
-        scripts: { start: "node index.js" },
-      }),
-    );
-    writeFileSync(join(dir, "README.md"), "# Example CLI\n\nRun `example-cli doctor` for diagnostics.\n");
-    mkdirSync(join(dir, "src"), { recursive: true });
-    writeFileSync(join(dir, "src", "index.ts"), "export function doctor() { return true; }\n");
-    writeFileSync(join(dir, "index.test.ts"), 'test("help", () => "--help Unknown command doctor");\n');
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_legibility.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("CLI diagnosability signals found")]),
-    );
-  });
-
-  test("non-CLI repos still require observability signals", async () => {
-    const dir = tmpDir("d3-non-cli-no-obs");
-    writeFileSync(
-      join(dir, "package.json"),
-      JSON.stringify({ name: "web-app", scripts: { dev: "next dev" }, dependencies: { react: "^18" } }),
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_legibility.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("No observability stack detected")]),
-    );
-  });
-});
-
-describe("D4: Golden Principles — depth checks", () => {
-  test("counts golden principles and reports count", async () => {
-    const dir = tmpDir("d4-count");
-    mkdirSync(join(dir, "docs"), { recursive: true });
-    writeFileSync(
-      join(dir, "docs", "golden-principles.md"),
-      "# Golden Principles\n\n## Rule One\n\n## Rule Two\n\n## Rule Three\n\n## Rule Four\n\n## Rule Five\n\n## Rule Six\n",
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.golden_principles.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("6 principles")]),
-    );
-  });
-
-  test("warns when fewer than 5 principles", async () => {
-    const dir = tmpDir("d4-few");
-    mkdirSync(join(dir, "docs"), { recursive: true });
-    writeFileSync(join(dir, "docs", "golden-principles.md"), "# Golden Principles\n\n## Rule One\n\n## Rule Two\n");
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.golden_principles.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("consider adding more")]),
-    );
-  });
-
-  test("detects anti-patterns documentation", async () => {
-    const dir = tmpDir("d4-anti");
-    mkdirSync(join(dir, "docs"), { recursive: true });
-    writeFileSync(
-      join(dir, "docs", "golden-principles.md"),
-      "# Golden Principles\n\n## Anti-patterns\n\nNever use any in TypeScript.\nAvoid nested ternaries.\n",
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.golden_principles.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Anti-patterns documented")]),
-    );
-  });
-
-  test("reports CI enforcement quality gates", async () => {
-    const dir = tmpDir("d4-ci-quality");
-    mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
-    writeFileSync(
-      join(dir, ".github", "workflows", "ci.yml"),
-      "name: CI\njobs:\n  quality:\n    steps:\n      - run: bun lint\n      - run: bun test\n      - run: bun typecheck\n      - run: bun build\n",
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.golden_principles.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("CI enforces")]),
-    );
-  });
-});
-
-describe("D5: Agent Workflow — tightened checks", () => {
-  test("detects conductor.json as agent config", async () => {
-    const dir = tmpDir("d5-conductor");
-    writeFileSync(join(dir, "conductor.json"), '{"agents": []}');
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_workflow.score).toBeGreaterThanOrEqual(1);
-    expect(result.scores.agent_workflow.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Agent configuration found")]),
-    );
-  });
-
-  test("risk-policy.json counts for workflow governance", async () => {
-    const dir = tmpDir("d5-risk");
-    writeFileSync(join(dir, "risk-policy.json"), '{"tiers": []}');
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_workflow.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("risk-policy.json")]),
-    );
-  });
-
-  test("issue templates count for workflow governance", async () => {
-    const dir = tmpDir("d5-issues");
-    mkdirSync(join(dir, ".github", "ISSUE_TEMPLATE"), { recursive: true });
-    writeFileSync(join(dir, ".github", "ISSUE_TEMPLATE", "bug.md"), "# Bug Report");
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_workflow.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("issue templates")]),
-    );
-  });
-
-  test("CI workflows with 2+ enforcement steps scores +1", async () => {
-    const dir = tmpDir("d5-ci-enforce");
-    mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
-    writeFileSync(
-      join(dir, ".github", "workflows", "ci.yml"),
-      "name: CI\njobs:\n  qa:\n    steps:\n      - run: bun lint\n      - run: bun test\n      - run: bun build\n",
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_workflow.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("CI workflows with enforcement")]),
-    );
-  });
-
-  test("CI workflows without enough enforcement steps warns", async () => {
-    const dir = tmpDir("d5-ci-weak");
-    mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
-    writeFileSync(
-      join(dir, ".github", "workflows", "deploy.yml"),
-      "name: Deploy\njobs:\n  deploy:\n    steps:\n      - run: echo deploying\n",
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_workflow.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("lack sufficient enforcement")]),
-    );
-  });
-
-  test("does not treat actions/checkout as an enforcement gate", async () => {
-    const dir = tmpDir("d5-ci-checkout-only");
-    mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
-    writeFileSync(
-      join(dir, ".github", "workflows", "ci.yml"),
-      "name: CI\njobs:\n  setup:\n    steps:\n      - uses: actions/checkout@v4\n",
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_workflow.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("lack sufficient enforcement")]),
-    );
-  });
-});
-
-describe("D6: Garbage Collection — active GC detection", () => {
-  test("doc-gardener script counts for doc-gardening", async () => {
-    const dir = tmpDir("d6-gardener");
-    mkdirSync(join(dir, "scripts"), { recursive: true });
-    writeFileSync(join(dir, "scripts", "doc-gardener.ts"), "// gardener script");
-    mkdirSync(join(dir, "docs", "exec-plans"), { recursive: true });
-    writeFileSync(join(dir, "docs", "exec-plans", "tech-debt-tracker.md"), "# Debt");
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.garbage_collection.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Active doc-gardening detected")]),
-    );
-  });
-
-  test("3+ verified docs counts for doc-gardening", async () => {
-    const dir = tmpDir("d6-verified");
-    mkdirSync(join(dir, "docs"), { recursive: true });
-    writeFileSync(join(dir, "docs", "a.md"), "# A\n<!-- Verified: 2026-01-01 -->");
-    writeFileSync(join(dir, "docs", "b.md"), "# B\n<!-- Verified: 2026-01-01 -->");
-    writeFileSync(join(dir, "docs", "c.md"), "# C\n<!-- Verified: 2026-01-01 -->");
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.garbage_collection.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Active doc-gardening detected")]),
-    );
-  });
-
-  test("risk-policy.json with docsDriftRules counts for quality grades", async () => {
-    const dir = tmpDir("d6-drift");
-    writeFileSync(join(dir, "risk-policy.json"), '{"docsDriftRules": [{"watch": "src/", "docs": "docs/api.md"}]}');
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.garbage_collection.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Drift enforcement detected")]),
-    );
-  });
-
-  test("docs-drift script counts for quality grades", async () => {
-    const dir = tmpDir("d6-drift-script");
-    mkdirSync(join(dir, "scripts"), { recursive: true });
-    writeFileSync(join(dir, "scripts", "docs-drift-check.ts"), "// drift checker");
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.garbage_collection.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("Drift enforcement detected")]),
-    );
-  });
-});
-
-// ─── Doctor New Checks ──────────────────────────────────────────────────────
-
-describe("doctor — new checks", () => {
-  test("checks for risk-policy.json", async () => {
-    const dir = tmpDir("doctor-risk");
-    writeFileSync(join(dir, "risk-policy.json"), "{}");
-
-    const { stdout } = await runCli(`doctor ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.checks.some((c: { check: string }) => c.check.includes("risk-policy.json"))).toBe(true);
-  });
-
-  test("warns when risk-policy.json missing", async () => {
-    const dir = tmpDir("doctor-no-risk");
-
-    const { stdout } = await runCli(`doctor ${dir}`);
-    const result = JSON.parse(stdout);
-
-    const riskCheck = result.checks.find((c: { check: string }) => c.check.includes("risk-policy"));
-    expect(riskCheck).toBeDefined();
-    expect(riskCheck.status).toBe("warn");
-  });
-
-  test("reports verification headers presence", async () => {
-    const dir = tmpDir("doctor-verified");
-    mkdirSync(join(dir, "docs"), { recursive: true });
-    writeFileSync(join(dir, "docs", "api.md"), "<!-- Verified: 2026-02-01 -->\n# API");
-
-    const { stdout } = await runCli(`doctor ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.checks.some((c: { check: string }) => c.check.includes("Verification headers"))).toBe(true);
-  });
-
-  test("reports CI enforcement quality when workflows have gates", async () => {
-    const dir = tmpDir("doctor-ci-gates");
-    mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
-    writeFileSync(
-      join(dir, ".github", "workflows", "ci.yml"),
-      "name: CI\njobs:\n  check:\n    steps:\n      - run: bun lint\n      - run: bun test\n",
-    );
-
-    const { stdout } = await runCli(`doctor ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.checks.some((c: { check: string }) => c.check.includes("CI enforces"))).toBe(true);
-  });
-});
-
-// ─── Evolve Path Updates ────────────────────────────────────────────────────
-
-describe("evolve — updated paths", () => {
-  test("L2 path includes risk tiers and doc-gardening steps", async () => {
-    const dir = tmpDir("evolve-l2-path");
-    // Create enough structure to reach L2 (score 9-13)
-    await runCli(`init ${dir}`);
-    // Add linter and CI to boost score
-    writeFileSync(join(dir, "biome.json"), "{}");
-    mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
-    writeFileSync(
-      join(dir, ".github", "workflows", "ci.yml"),
-      "name: CI\njobs:\n  test:\n    run: bun test\n  lint:\n    run: bun lint\n",
-    );
-    writeFileSync(join(dir, "CLAUDE.md"), "# Agent config");
-
-    const { stdout } = await runCli(`evolve ${dir}`);
-    const result = JSON.parse(stdout);
-
-    // Should be at L2 or higher
-    if (result.current_level.startsWith("L2")) {
-      const stepActions = result.steps.map((s: { action: string }) => s.action);
-      expect(stepActions).toEqual(expect.arrayContaining([expect.stringContaining("risk tiers")]));
-      expect(stepActions).toEqual(expect.arrayContaining([expect.stringContaining("doc-gardening")]));
-    }
-  });
-});
-
-// ─── Help & Error Handling ──────────────────────────────────────────────────
-
-describe("reins help", () => {
-  test("shows help with no arguments", async () => {
-    const { stdout, exitCode } = await runCli("help");
-    expect(exitCode).toBe(0);
-    expect(stdout).toContain("reins");
-    expect(stdout).toContain("init");
-    expect(stdout).toContain("audit");
-    expect(stdout).toContain("evolve");
-    expect(stdout).toContain("doctor");
-  });
-
-  test("shows help with --help flag", async () => {
-    const { stdout, exitCode } = await runCli("--help");
-    expect(exitCode).toBe(0);
-    expect(stdout).toContain("COMMANDS");
-  });
-
-  test("rejects unknown commands", async () => {
-    const { stderr, exitCode } = await runCli("foobar");
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("Unknown command");
-  });
-});
-
-// ─── Docs Contract ──────────────────────────────────────────────────────────
-
-describe("docs contract — skill/cli/human model clarity", () => {
-  test("README keeps canonical model and steering loop", () => {
+  test("README, AGENTS.md, and SKILL.md stay aligned on v2 commands", () => {
     const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf-8");
-    expect(readme).toContain("## The model (for humans and agents)");
-    expect(readme).toContain("| **Skill** |");
-    expect(readme).toContain("| **CLI** |");
-    expect(readme).toContain("| **Human** |");
-    expect(readme).toContain("## The steering loop");
-    expect(readme).toContain("Install/refresh skill -> Audit -> Doctor/Evolve -> Apply changes -> Re-audit");
-  });
-
-  test("AGENTS.md keeps product split explicit", () => {
     const agents = readFileSync(join(REPO_ROOT, "AGENTS.md"), "utf-8");
-    expect(agents).toContain("## Product Model (Must Keep Clear)");
-    expect(agents).toContain("`cli/reins` is the product engine");
-    expect(agents).toContain("`skill/Reins` is the control-plane wrapper");
-    expect(agents).toContain("Humans steer outcomes");
-  });
+    const skill = readFileSync(join(REPO_ROOT, "skill/Reins/SKILL.md"), "utf-8");
 
-  test("skill instructions keep execution model contract", () => {
-    const skill = readFileSync(join(REPO_ROOT, "skill", "Reins", "SKILL.md"), "utf-8");
-    expect(skill).toContain("## Execution Model (Critical)");
-    expect(skill).toContain("The CLI is the execution engine and scoring source of truth.");
-    expect(skill).toContain("This skill is the control plane for agent behavior");
-    expect(skill).toContain("Always run commands and parse JSON outputs.");
-  });
-
-  test("CLI README explains skill relationship for end-user agents", () => {
-    const cliReadme = readFileSync(join(REPO_ROOT, "cli", "reins", "README.md"), "utf-8");
-    expect(cliReadme).toContain("## Relationship to the Reins skill");
-    expect(cliReadme).toContain("`reins-cli` is the execution engine");
-    expect(cliReadme).toContain("The Reins skill is the control plane");
-    expect(cliReadme).toContain("npx skills add WellDunDun/reins");
-  });
-});
-
-// ─── Compare Command ─────────────────────────────────────────────────────────
-
-describe("reins compare", () => {
-  test("outputs score deltas against a baseline", async () => {
-    const dir = tmpDir("compare-basic");
-    await runCli(`init ${dir}`);
-
-    // Save a baseline
-    const { stdout: baselineJson } = await runCli(`audit ${dir}`);
-    const baselinePath = join(dir, "baseline.json");
-    writeFileSync(baselinePath, baselineJson);
-
-    // Add linter to change score
-    writeFileSync(join(dir, "biome.json"), "{}");
-
-    const { stdout, exitCode } = await runCli(`compare ${dir} ${baselinePath}`);
-    expect(exitCode).toBe(0);
-
-    const result = JSON.parse(stdout);
-    expect(result.command).toBe("compare");
-    expect(result.score_delta).toBeGreaterThanOrEqual(0);
-    expect(result.dimensions).toBeInstanceOf(Array);
-    expect(result.dimensions.length).toBe(6);
-    expect(result.dimensions[0]).toHaveProperty("dimension");
-    expect(result.dimensions[0]).toHaveProperty("delta");
-  });
-
-  test("shows maturity level change", async () => {
-    const dir = tmpDir("compare-level");
-
-    // Baseline with empty dir (L0)
-    const { stdout: baselineJson } = await runCli(`audit ${dir}`);
-    const baselinePath = join(dir, "baseline.json");
-    writeFileSync(baselinePath, baselineJson);
-
-    // Scaffold to raise score
-    await runCli(`init ${dir} --force`);
-
-    const { stdout } = await runCli(`compare ${dir} ${baselinePath}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.before_level).toBe("L0: Manual");
-    expect(result.level_changed).toBe(true);
-  });
-
-  test("fails with missing baseline", async () => {
-    const dir = tmpDir("compare-missing");
-    const { stderr, exitCode } = await runCli(`compare ${dir} ${dir}/nonexistent.json`);
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("Baseline file not found");
-  });
-
-  test("fails without baseline argument", async () => {
-    const dir = tmpDir("compare-no-arg");
-    const { stderr, exitCode } = await runCli(`compare ${dir}`);
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("Missing baseline file");
-  });
-});
-
-// ─── MCP Tool Proliferation ─────────────────────────────────────────────────
-
-describe("MCP tool proliferation detection", () => {
-  test("warns when more than 10 MCP servers configured", async () => {
-    const dir = tmpDir("mcp-proliferation");
-    mkdirSync(join(dir, ".claude"), { recursive: true });
-    const servers: Record<string, unknown> = {};
-    for (let i = 0; i < 12; i++) {
-      servers[`tool-${i}`] = { command: "echo" };
-    }
-    writeFileSync(join(dir, ".claude", "mcp.json"), JSON.stringify({ mcpServers: servers }));
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_workflow.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("proliferation warning: 12 servers")]),
-    );
-  });
-
-  test("reports healthy tool count when under 10", async () => {
-    const dir = tmpDir("mcp-healthy");
-    mkdirSync(join(dir, ".claude"), { recursive: true });
-    writeFileSync(
-      join(dir, ".claude", "mcp.json"),
-      JSON.stringify({ mcpServers: { tool1: {}, tool2: {}, tool3: {} } }),
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_workflow.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("MCP tools configured: 3 servers (healthy)")]),
-    );
-  });
-});
-
-// ─── Custom Checks Plugin ───────────────────────────────────────────────────
-
-describe("custom checks plugin", () => {
-  test("file-exists check appears in audit findings", async () => {
-    const dir = tmpDir("custom-file-exists");
-    mkdirSync(join(dir, ".reins"), { recursive: true });
-    writeFileSync(join(dir, "SECURITY.md"), "# Security policy");
-    writeFileSync(
-      join(dir, ".reins", "custom-checks.json"),
-      JSON.stringify({
-        checks: [
-          { name: "Security policy", type: "file-exists", path: "SECURITY.md", dimension: "repository_knowledge" },
-        ],
-      }),
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.repository_knowledge.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("[custom] Security policy: SECURITY.md exists")]),
-    );
-  });
-
-  test("file-exists check reports missing file", async () => {
-    const dir = tmpDir("custom-file-missing");
-    mkdirSync(join(dir, ".reins"), { recursive: true });
-    writeFileSync(
-      join(dir, ".reins", "custom-checks.json"),
-      JSON.stringify({
-        checks: [
-          { name: "Missing file", type: "file-exists", path: "NOPE.md", dimension: "repository_knowledge" },
-        ],
-      }),
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.repository_knowledge.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("[custom] Missing file: NOPE.md missing")]),
-    );
-  });
-
-  test("file-contains check matches pattern", async () => {
-    const dir = tmpDir("custom-contains");
-    mkdirSync(join(dir, ".reins"), { recursive: true });
-    writeFileSync(join(dir, "README.md"), "# My Project\n\nThis project uses TypeScript.");
-    writeFileSync(
-      join(dir, ".reins", "custom-checks.json"),
-      JSON.stringify({
-        checks: [
-          {
-            name: "TypeScript mentioned",
-            type: "file-contains",
-            path: "README.md",
-            pattern: "TypeScript",
-            dimension: "agent_legibility",
-          },
-        ],
-      }),
-    );
-
-    const { stdout } = await runCli(`audit ${dir}`);
-    const result = JSON.parse(stdout);
-
-    expect(result.scores.agent_legibility.findings).toEqual(
-      expect.arrayContaining([expect.stringContaining("[custom] TypeScript mentioned: pattern found")]),
-    );
+    expect(readme).toContain("reins-cli@latest doctor");
+    expect(readme).toContain("reins-cli@latest traces");
+    expect(agents).toContain("cli/reins/src/index.ts");
+    expect(agents).toContain("skill/Reins/SKILL.md");
+    expect(skill).toContain("reins doctor .");
+    expect(skill).toContain("reins traces .");
+    expect(skill).toContain("reins recall");
   });
 });

@@ -1,128 +1,65 @@
 ---
 name: Reins
-description: Reins CLI skill for scaffold/audit/doctor/evolve workflows. Use when setting up or evaluating harness-engineering repo readiness and maturity with Reins commands.
+description: Evidence-driven harness engineering CLI skill for checking lean AGENTS.md links/parity, mechanical hooks & back-pressure, mining Claude Code & Codex traces for verified recurring fixes, and live error->fix recall.
 ---
 
-# Reins
+# Reins v2
 
-Use the Reins CLI to operationalize harness engineering in any repository.
-
-## Execution Model (Critical)
-
-1. The CLI is the execution engine and scoring source of truth.
-2. This skill is the control plane for agent behavior (routing, command order, JSON parsing discipline).
-3. Humans steer goals and tradeoffs; agents execute the loop.
-
-Do not re-implement CLI logic in skill instructions. Always run commands and parse JSON outputs.
+Use the Reins CLI to keep a repository's agent harness lean, mechanically enforced, and grounded in real session traces.
 
 ## Use When
 
-Use this skill when the user asks to:
-- Scaffold repository readiness artifacts (`AGENTS.md`, `ARCHITECTURE.md`, `docs/`, `risk-policy.json`)
-- Audit or score agent-readiness/maturity (0-24, maturity levels, weakest dimensions)
-- Diagnose readiness gaps with `doctor` (pass/fail/warn health checks with prescriptive fixes)
-- Evolve the repository to the next Reins maturity level
-- Improve docs-drift/policy-as-code enforcement tied to Reins outputs
-- Understand harness engineering methodology or maturity levels
-
-## Don't Use When
-
-Do not use this skill for:
-- Generic code implementation/debugging unrelated to Reins workflows
-- General-purpose lint/test/security checks that do not request Reins scoring or scaffolding
-- Product/domain feature design that does not involve harness-engineering structure
-- Questions about installing random third-party skills (use skill discovery/installer flows instead)
+- Checking a repo's `AGENTS.md` hygiene (broken local links, context bloat, `CLAUDE.md` parity) and mechanical enforcement (linters, hooks, fast test/typecheck back-pressure, CI)
+- Mining local Claude Code and Codex traces for verified recurring failures, developer corrections, or static-doc drift (`reins traces .`, `reins doctor .`)
+- Looking up a previously solved recurring error before burning turns guessing (`reins recall "<error>"`)
+- Bootstrapping a minimal `AGENTS.md` + `CLAUDE.md` symlink (`reins init .`)
 
 ## Command Execution Policy
 
-Use this order when running commands:
+1. If working inside the Reins repository itself:
+   `cd cli/reins && bun src/index.ts <command> ...`
+2. Otherwise:
+   `npx reins-cli@latest <command> ...`
 
-1. In user repositories, check if installed skills are stale:
-`npx skills check`
-If updates are available, refresh before running workflow commands:
-`npx skills update`
-2. If working inside the Reins repository itself:
-`cd cli/reins && bun src/index.ts <command> ../..`
-3. Otherwise (or if local source is unavailable):
-`npx reins-cli@latest <command> <target-path>`
+All commands output deterministic JSON by default. **Always parse JSON output** instead of matching prose.
 
-All Reins commands output deterministic JSON. **Always parse JSON output** — never text-match against findings strings.
-
-## Quick Reference
-
-### CLI Commands
+## Core Commands
 
 ```bash
-# Scaffold harness engineering structure
-reins init <path> [--name <name>] [--force] [--pack <auto|agent-factory>]
+# Full harness check: instructions + mechanical hooks/back-pressure + local trace evidence
+reins doctor .
 
-# Score maturity across 6 dimensions (0-24)
-reins audit <path>
+# Static CI check (skips local traces)
+reins doctor . --no-traces
 
-# Health check with prescriptive fixes
-reins doctor <path>
+# Mine Claude Code & Codex traces for this repo (rolls up worktrees automatically)
+reins traces .
 
-# Roadmap to next maturity level
-reins evolve <path> [--apply]
+# Export verified recurring fixes as a SKILL.md
+reins traces . --as-skill repo-ops -o .claude/skills/repo-ops/SKILL.md
 
-# Compare audits across repos or over time
-reins compare <path1> <path2>
+# Fast local recall of a verified error -> working command fix
+reins recall "Cannot find module"
 
-# Show usage
-reins help
+# Run zero-dependency MCP stdio server (reins_recall_fix, reins_recall_corrections, reins_doctor)
+reins mcp
+
+# Bootstrap a lean AGENTS.md (<40 lines) + CLAUDE.md symlink
+reins init .
 ```
 
-### Maturity Levels
+## Graduation Priority (Never Bloat `AGENTS.md`)
 
-| Score | Level | Description |
-|-------|-------|-------------|
-| 0-6 | **L0: Manual** | Traditional engineering, no agent infrastructure |
-| 7-12 | **L1: Inloop** | Agents help, but humans still write code |
-| 13-18 | **L2: Guided Outloop** | Humans steer, agents execute most code |
-| 19-21 | **L3: Full Outloop** | Agents handle full lifecycle with human oversight |
-| 22-24 | **L4: Zero Touch** | Agents maintain, clean, and evolve the system |
+When `reins doctor` or `reins traces` surfaces a `verified` recurring failure (≥2 independent sessions):
 
-## Core Reins Principles
-
-1. **Repository is the system of record** -- Knowledge stays in versioned files.
-2. **Humans steer, agents execute** -- Prompt-first workflows over manual edits where possible.
-3. **Mechanical enforcement over intent-only docs** -- CI and policy-as-code back every rule.
-4. **Progressive disclosure** -- AGENTS.md is the map, deep docs hold details.
-5. **Continuous cleanup** -- Track debt, docs drift, and stale patterns as first-class work.
+1. **`hook-or-script` (Preferred):** Fix the script, lint rule, or Claude/git hook so the failure cannot recur.
+2. **`agents-md` (Second):** Add a single concise invariant line to `AGENTS.md` only for non-obvious repo facts.
+3. **`local-recall` (Keep out of `AGENTS.md`):** Leave machine/network/transport quirks (e.g. `git -c http.postBuffer=...`) in local recall (`reins recall` / `reins mcp`).
 
 ## Workflow Routing
 
 | Trigger | Workflow | File |
-|---------|----------|------|
-| scaffold, init, setup, bootstrap | Scaffold | Workflows/Scaffold.md |
-| audit, score, assess, readiness | Audit | Workflows/Audit.md |
-| doctor, health check, diagnose, gaps | Doctor | Workflows/Doctor.md |
-| evolve, improve, mature, level up | Evolve | Workflows/Evolve.md |
-
-## Resource Index
-
-| Resource | Purpose |
-|----------|---------|
-| `SKILL.md` | Skill routing, triggers, quick reference |
-| `HarnessMethodology.md` | Full methodology reference (5 pillars, 10 production patterns) |
-| `Workflows/Scaffold.md` | Scaffold workflow with step-by-step guide |
-| `Workflows/Audit.md` | Audit workflow with dimension details and output format |
-| `Workflows/Doctor.md` | Doctor workflow with health checks and fix guidance |
-| `Workflows/Evolve.md` | Evolve workflow with level-up paths |
-
-## Examples
-
-- "Scaffold this repo for Reins"
-- "Audit this project with Reins and summarize the weakest dimensions"
-- "Run doctor on this repo and fix everything that fails"
-- "Evolve this repo to the next Reins maturity level"
-- "What's the harness engineering maturity of this project?"
-
-## Negative Examples
-
-These should not trigger Reins:
-- "Fix this React hydration bug"
-- "Add OAuth login to the API"
-- "Run normal project lint and unit tests"
-
-Route to general coding workflows unless the user explicitly asks for Reins scaffolding, audit, doctor, or evolve operations.
+| :--- | :--- | :--- |
+| doctor, check harness, audit links, hooks | Doctor | `Workflows/Doctor.md` |
+| traces, harvest, doc drift, recurring failures, export skill | Traces | `Workflows/Traces.md` |
+| recall, have we seen this error before, fix lookup | Recall | `Workflows/Recall.md` |

@@ -1,50 +1,66 @@
 #!/usr/bin/env bun
 
-import { runAudit, runAuditCommand } from "./lib/commands/audit";
-import { runCompare } from "./lib/commands/compare";
 import { runDoctor } from "./lib/commands/doctor";
-import { runEvolve } from "./lib/commands/evolve";
-import { runInit as runInitCommand } from "./lib/commands/init";
+import { runInit } from "./lib/commands/init";
+import { runMcpServer } from "./lib/commands/mcp";
+import { runRecall } from "./lib/commands/recall";
+import { runTraces } from "./lib/commands/traces";
+import type { HarnessName } from "./lib/types";
+
+const VERSION = "0.2.0";
 
 function printHelp(): void {
-  const help = `reins — Harness Engineering CLI
+  const help = `reins v${VERSION} — Evidence-Driven Harness Engineering CLI
 
 USAGE:
   reins <command> [options]
 
 COMMANDS:
-  init <path>     Scaffold harness engineering structure in target directory
-  audit <path>    Audit a project against harness engineering principles
-  evolve <path>   Show evolution path to next maturity level
-  doctor <path>   Check project health with prescriptive fixes
-  compare <path> <baseline.json>  Compare current audit against a saved baseline
-  help            Show this help message
+  doctor [path]       Check lean AGENTS.md links/parity, hooks & back-pressure, and trace-backed failures
+  traces [path]       Mine local Claude Code & Codex traces for verified fixes, corrections & doc drift
+  recall <query>      Fast local BM25 recall of verified error -> recovery fixes and developer corrections
+  mcp                 Start the zero-dependency MCP stdio server (reins_recall_fix, reins_doctor)
+  init [path]         Scaffold a lean AGENTS.md (<40 lines) and CLAUDE.md symlink
+  help                Show this help message
 
 OPTIONS:
-  --name <name>   Project name (default: directory name)
-  --force         Overwrite existing files
-  --pack <name>   Optional automation pack (auto, agent-factory)
-  --apply         Auto-run scaffolding steps during evolve
-  --json          Force JSON output (default)
+  --no-traces         Skip local trace scanning in 'doctor' (recommended for CI)
+  --all               Scan/recall across all indexed repositories instead of just [path]
+  --limit <n>         Max trace files to scan (default: 200) or recall hits (default: 5)
+  --harness <name>    Filter trace source: auto | claude-code | codex (default: auto)
+  --dir <path>        Override trace directory instead of ~/.claude and ~/.codex
+  --cache <path>      Override local trace cache path (default: ~/.reins/trace-index.json)
+  --format <fmt>      Output format for 'traces': json | markdown (default: json)
+  --as-skill <name>   Emit 'traces' output as a YAML-frontmatter SKILL.md
+  -o, --out <file>    Write 'traces' output to a file
+  --kind <k>          Recall filter: all | fixes | corrections | precedents (default: all)
+  --path <dir>        Scope 'recall' or 'mcp' to a specific repo and its worktrees
+  --sync              Force trace index refresh during 'recall'
+  --name <name>       Project name for 'init'
+  --force             Overwrite existing files during 'init'
+  --no-claude-link    Skip creating CLAUDE.md -> AGENTS.md symlink during 'init'
 
 EXAMPLES:
-  reins init .                    # Scaffold in current directory
-  reins init ./my-project --name "My Project"
-  reins init . --pack auto        # Adaptive pack selection by stack signals
-  reins init . --pack agent-factory
-  reins audit .                   # Score current project
-  reins evolve .                  # Get evolution roadmap
-  reins evolve . --apply          # Evolve with auto-scaffolding
-  reins doctor .                  # Get prescriptive fixes
-
-MATURITY LEVELS:
-  L0: Manual          (0-6)   Traditional engineering
-  L1: Inloop          (7-12)  Agents in the loop, humans code
-  L2: Guided Outloop  (13-18) Humans steer, agents execute
-  L3: Full Outloop    (19-21) Agents handle full lifecycle
-  L4: Zero Touch      (22-24) System maintains itself
+  reins doctor .                        # Full check: instructions + hooks + local traces
+  reins doctor . --no-traces            # Deterministic static CI check
+  reins traces .                        # Harvest verified recurring fixes for this repo + worktrees
+  reins traces . --as-skill repo-ops    # Export verified runbook as SKILL.md
+  reins recall "Cannot find module"     # Recall a working fix from prior sessions
+  reins mcp                             # Expose live recall & doctor over MCP stdio
+  reins init .                          # Create a concise AGENTS.md + CLAUDE.md symlink
 `;
   console.log(help);
+}
+
+function parseHarness(val: string | undefined): "auto" | HarnessName {
+  if (val === "claude-code" || val === "codex" || val === "auto") return val;
+  return "auto";
+}
+
+function getPositionalPath(args: string[], startIndex = 1): string {
+  const candidate = args[startIndex];
+  if (!candidate || candidate.startsWith("-")) return ".";
+  return candidate;
 }
 
 function main(): void {
@@ -56,46 +72,94 @@ function main(): void {
     process.exit(0);
   }
 
-  const hasFlag = (flag: string) => args.includes(flag);
-  const getFlagValue = (flag: string): string | undefined => {
+  if (command === "--version" || command === "-v") {
+    console.log(`reins ${VERSION}`);
+    process.exit(0);
+  }
+
+  const hasFlag = (flag: string): boolean => args.includes(flag);
+  const getFlag = (flag: string, shortFlag?: string): string | undefined => {
     const idx = args.indexOf(flag);
-    return idx !== -1 && idx + 1 < args.length ? args[idx + 1] : undefined;
+    if (idx !== -1 && idx + 1 < args.length) return args[idx + 1];
+    if (shortFlag) {
+      const sIdx = args.indexOf(shortFlag);
+      if (sIdx !== -1 && sIdx + 1 < args.length) return args[sIdx + 1];
+    }
+    return undefined;
+  };
+  const getIntFlag = (flag: string, fallback: number): number => {
+    const raw = getFlag(flag);
+    if (!raw) return fallback;
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isNaN(parsed) || parsed <= 0 ? fallback : parsed;
   };
 
   switch (command) {
     case "init": {
-      const path = args[1] || ".";
-      runInitCommand({
-        path,
-        name: getFlagValue("--name") || "",
+      runInit({
+        path: getPositionalPath(args, 1),
+        name: getFlag("--name"),
         force: hasFlag("--force"),
-        pack: getFlagValue("--pack") || "none",
+        symlinkClaude: !hasFlag("--no-claude-link"),
       });
       break;
     }
-    case "audit": {
-      const path = args[1] || ".";
-      runAuditCommand(path);
+    case "doctor": {
+      runDoctor({
+        path: getPositionalPath(args, 1),
+        traces: !hasFlag("--no-traces"),
+        limit: getIntFlag("--limit", 200),
+        harness: parseHarness(getFlag("--harness")),
+        traceDir: getFlag("--dir"),
+        cachePath: getFlag("--cache"),
+      });
       break;
     }
-    case "evolve": {
-      const path = args[1] || ".";
-      runEvolve(path, hasFlag("--apply"), { runAudit, runInit: runInitCommand });
+    case "traces": {
+      const formatRaw = getFlag("--format");
+      const format = formatRaw === "markdown" ? "markdown" : "json";
+      runTraces({
+        path: getPositionalPath(args, 1),
+        all: hasFlag("--all"),
+        limit: getIntFlag("--limit", 200),
+        maxItems: getIntFlag("--max-items", 12),
+        harness: parseHarness(getFlag("--harness")),
+        traceDir: getFlag("--dir"),
+        cachePath: getFlag("--cache"),
+        format,
+        asSkill: getFlag("--as-skill"),
+        out: getFlag("--out", "-o"),
+        forceSync: hasFlag("--sync"),
+      });
       break;
     }
-    case "compare": {
-      const path = args[1] || ".";
-      const baseline = args[2];
-      if (!baseline) {
-        console.error(JSON.stringify({ error: "Missing baseline file. Usage: reins compare <path> <baseline.json>" }));
+    case "recall": {
+      const query = args[1];
+      if (!query || query.startsWith("-")) {
+        console.error(JSON.stringify({ error: 'Missing query. Usage: reins recall "<error or topic>"' }));
         process.exit(1);
       }
-      runCompare(path, baseline, { runAudit });
+      const kindRaw = getFlag("--kind");
+      const kind = kindRaw === "fixes" || kindRaw === "corrections" || kindRaw === "precedents" ? kindRaw : "all";
+      runRecall({
+        query,
+        path: getFlag("--path"),
+        all: hasFlag("--all") || !getFlag("--path"),
+        kind,
+        limit: getIntFlag("--limit", 5),
+        traceDir: getFlag("--dir"),
+        cachePath: getFlag("--cache"),
+        harness: parseHarness(getFlag("--harness")),
+        sync: hasFlag("--sync"),
+      });
       break;
     }
-    case "doctor": {
-      const path = args[1] || ".";
-      runDoctor(path);
+    case "mcp": {
+      runMcpServer({
+        cachePath: getFlag("--cache"),
+        traceDir: getFlag("--dir"),
+        defaultPath: getFlag("--path"),
+      });
       break;
     }
     default:

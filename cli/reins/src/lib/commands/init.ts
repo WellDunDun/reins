@@ -1,174 +1,131 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import type { ResolvedAutomationPack } from "../automation-pack";
-import {
-  type AutomationPack,
-  normalizeAutomationPack,
-  resolveAutomationPack,
-  scaffoldAutomationPack,
-} from "../automation-pack";
-import {
-  agentsMdTemplate,
-  architectureMdTemplate,
-  coreBeliefsTemplate,
-  designDocsIndexTemplate,
-  goldenPrinciplesTemplate,
-  productSpecsIndexTemplate,
-  riskPolicyTemplate,
-  specMdTemplate,
-  techDebtTrackerTemplate,
-  workflowMdTemplate,
-} from "../templates";
-import type { InitOptions } from "../types";
 
-interface InitContext {
-  targetDir: string;
-  projectName: string;
-  requestedPack: AutomationPack;
+export interface InitOptions {
+  path: string;
+  name?: string;
+  force?: boolean;
+  symlinkClaude?: boolean;
 }
 
-function parseRequestedPack(rawPack: string): AutomationPack {
-  const requestedPack = normalizeAutomationPack(rawPack || "none");
-  if (requestedPack) return requestedPack;
+function detectCommands(targetDir: string): { install: string; test: string; lint: string; typecheck: string } {
+  const pkgPath = join(targetDir, "package.json");
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf-8")) as { scripts?: Record<string, string> };
+      const scripts = pkg.scripts ?? {};
+      const runner =
+        existsSync(join(targetDir, "bun.lock")) || existsSync(join(targetDir, "bun.lockb"))
+          ? "bun"
+          : existsSync(join(targetDir, "pnpm-lock.yaml"))
+            ? "pnpm"
+            : "npm";
+      const run = runner === "npm" ? "npm run" : runner;
+      return {
+        install: `${runner} install`,
+        test: "test" in scripts ? `${run} test` : `${run} test # TODO: verify`,
+        lint: "lint" in scripts ? `${run} lint` : "# TODO: add linter script",
+        typecheck: "typecheck" in scripts ? `${run} typecheck` : "# TODO: add typecheck script",
+      };
+    } catch {
+      // fallback below
+    }
+  }
 
-  console.error(
-    JSON.stringify({
-      error: `Unknown automation pack: ${rawPack}`,
-      allowed: ["none", "auto", "agent-factory"],
-      hint: "Use '--pack auto' for adaptive selection or '--pack agent-factory' for explicit scaffolding.",
-    }),
-  );
-  process.exit(1);
+  if (existsSync(join(targetDir, "pyproject.toml"))) {
+    return {
+      install: "uv sync",
+      test: "pytest",
+      lint: "ruff check .",
+      typecheck: "pyright",
+    };
+  }
+
+  if (existsSync(join(targetDir, "Cargo.toml"))) {
+    return {
+      install: "cargo fetch",
+      test: "cargo test",
+      lint: "cargo clippy --all-targets",
+      typecheck: "cargo check",
+    };
+  }
+
+  return {
+    install: "# TODO: add install command",
+    test: "# TODO: add fast test command",
+    lint: "# TODO: add linter command",
+    typecheck: "# TODO: add typecheck command",
+  };
 }
 
-function ensureInitTarget(targetDir: string, force: boolean, allowExistingAgents = false): void {
+function renderLeanAgentsMd(projectName: string, cmds: ReturnType<typeof detectCommands>): string {
+  return `# ${projectName}
+
+Keep this file concise (<60 lines). Put deterministic style/safety rules in linters, hooks, or CI scripts instead of prose.
+
+## Verified Commands
+
+- Install: \`${cmds.install}\`
+- Test: \`${cmds.test}\`
+- Lint: \`${cmds.lint}\`
+- Typecheck: \`${cmds.typecheck}\`
+
+## Non-Obvious Invariants
+
+- Add only verified repo-specific rules that agents repeatedly miss (run \`reins traces .\` to harvest from real sessions).
+
+## Boundaries
+
+- Do not commit credentials, tokens, or local environment files.
+- Prefer mechanical checks (hooks, lint rules, test assertions) over adding more prose here.
+`;
+}
+
+export function runInit(options: InitOptions): void {
+  const targetDir = resolve(options.path);
   if (!existsSync(targetDir)) {
     console.error(JSON.stringify({ error: `Directory does not exist: ${targetDir}` }));
     process.exit(1);
   }
 
-  const agentsMdPath = join(targetDir, "AGENTS.md");
-  if (!existsSync(agentsMdPath) || force || allowExistingAgents) return;
-
-  console.error(
-    JSON.stringify({
-      error: "AGENTS.md already exists. Use --force to overwrite.",
-      hint: "Run 'reins audit' to assess your current setup instead.",
-    }),
-  );
-  process.exit(1);
-}
-
-function createBaseDirectories(targetDir: string, created: string[]): void {
-  const dirs = [
-    "docs/design-docs",
-    "docs/exec-plans/active",
-    "docs/exec-plans/completed",
-    "docs/generated",
-    "docs/product-specs",
-    "docs/references",
-  ];
-
-  for (const dir of dirs) {
-    const fullPath = join(targetDir, dir);
-    if (existsSync(fullPath)) continue;
-
-    mkdirSync(fullPath, { recursive: true });
-    created.push(`${dir}/`);
-  }
-}
-
-function createBaseFiles(
-  targetDir: string,
-  projectName: string,
-  selectedPack: ResolvedAutomationPack,
-  force: boolean,
-  created: string[],
-): void {
-  const files: Array<{ path: string; content: string }> = [
-    { path: "AGENTS.md", content: agentsMdTemplate(projectName) },
-    { path: "ARCHITECTURE.md", content: architectureMdTemplate(projectName) },
-    { path: "risk-policy.json", content: riskPolicyTemplate(selectedPack) },
-    { path: "docs/golden-principles.md", content: goldenPrinciplesTemplate() },
-    { path: "docs/design-docs/index.md", content: designDocsIndexTemplate() },
-    { path: "docs/design-docs/core-beliefs.md", content: coreBeliefsTemplate() },
-    { path: "docs/product-specs/index.md", content: productSpecsIndexTemplate() },
-    { path: "docs/exec-plans/tech-debt-tracker.md", content: techDebtTrackerTemplate() },
-    { path: "WORKFLOW.md", content: workflowMdTemplate(projectName) },
-    { path: "SPEC.md", content: specMdTemplate(projectName) },
-  ];
-
-  for (const file of files) {
-    const fullPath = join(targetDir, file.path);
-    if (existsSync(fullPath) && !force) continue;
-
-    writeFileSync(fullPath, file.content);
-    created.push(file.path);
-  }
-}
-
-function buildNextSteps(
-  selectedPack: ResolvedAutomationPack,
-  requestedPack: AutomationPack,
-  packReason: string,
-): string[] {
-  const steps = [
-    "Edit AGENTS.md — fill in the project description",
-    "Edit ARCHITECTURE.md — define your business domains",
-    "Review risk-policy.json — set tiers and docs drift rules for your repo",
-    "Edit docs/golden-principles.md — customize rules for your project",
-    "Run 'reins audit .' to see your starting score",
-    "Review WORKFLOW.md — customize agent behavior and orchestration settings",
-  ];
-
-  if (selectedPack === "agent-factory") {
-    steps.push(
-      "Review generated scripts in scripts/ and tune checks for your stack and taste",
-      "Enable or adapt new workflows in .github/workflows/ to match your branch protections",
-      "Run 'node scripts/lint-structure.mjs' locally to baseline structural checks",
-    );
-    return steps;
-  }
-
-  if (requestedPack === "auto") {
-    steps.push(`Auto-pack selection: ${packReason}`);
-  }
-
-  return steps;
-}
-
-function buildInitContext(options: InitOptions): InitContext {
-  const targetDir = resolve(options.path);
-  return {
-    targetDir,
-    projectName: options.name || basename(targetDir),
-    requestedPack: parseRequestedPack(options.pack || "none"),
-  };
-}
-
-export function runInit(options: InitOptions): void {
-  const { targetDir, projectName, requestedPack } = buildInitContext(options);
-  ensureInitTarget(targetDir, options.force, options.allowExistingAgents ?? false);
-
-  const packResolution = resolveAutomationPack(targetDir, requestedPack);
-  const selectedPack = packResolution.selected;
+  const projectName = options.name || basename(targetDir);
+  const agentsPath = join(targetDir, "AGENTS.md");
   const created: string[] = [];
+  const skipped: string[] = [];
 
-  createBaseDirectories(targetDir, created);
-  createBaseFiles(targetDir, projectName, selectedPack, options.force, created);
-  created.push(...scaffoldAutomationPack(targetDir, selectedPack, options.force));
+  if (existsSync(agentsPath) && !options.force) {
+    skipped.push("AGENTS.md");
+  } else {
+    const cmds = detectCommands(targetDir);
+    writeFileSync(agentsPath, renderLeanAgentsMd(projectName, cmds), "utf-8");
+    created.push("AGENTS.md");
+  }
+
+  if (options.symlinkClaude !== false) {
+    const claudePath = join(targetDir, "CLAUDE.md");
+    if (existsSync(claudePath) && !options.force) {
+      skipped.push("CLAUDE.md");
+    } else {
+      try {
+        if (existsSync(claudePath)) unlinkSync(claudePath);
+        symlinkSync("AGENTS.md", claudePath);
+        created.push("CLAUDE.md -> AGENTS.md");
+      } catch {
+        skipped.push("CLAUDE.md");
+      }
+    }
+  }
 
   console.log(
     JSON.stringify(
       {
         command: "init",
+        schema_version: "2.0",
         project: projectName,
         target: targetDir,
-        requested_automation_pack: requestedPack === "none" ? null : requestedPack,
-        automation_pack: selectedPack === "none" ? null : selectedPack,
-        automation_pack_reason: packResolution.reason,
         created,
-        next_steps: buildNextSteps(selectedPack, requestedPack, packResolution.reason),
+        skipped,
+        next_step: "Run 'reins doctor .' to check instructions, hooks, and real agent traces.",
       },
       null,
       2,
