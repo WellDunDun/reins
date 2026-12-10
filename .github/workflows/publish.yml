@@ -31,9 +31,9 @@ jobs:
         working-directory: cli/reins
         run: bunx tsc --noEmit
 
-      - name: Self-audit
+      - name: Self-doctor
         working-directory: cli/reins
-        run: bun src/index.ts audit ../..
+        run: bun src/index.ts doctor ../.. --no-traces
 
   publish:
     if: github.ref == 'refs/heads/master'
