@@ -285,6 +285,41 @@ describe("reins doctor (static instructions + mechanical checks)", () => {
     // Line 6 is an irreducible judgment call -> must NOT be flagged.
     expect(codes.some((c: string) => c.endsWith("AGENTS.md:6"))).toBe(false);
   });
+
+  test("does not mark prose as duplicate when Biome formatter is disabled or noVar is unset", () => {
+    const dir = makeTempDir("prose-strict-biome-");
+    writeFileSync(
+      join(dir, "biome.json"),
+      JSON.stringify({
+        organizeImports: { enabled: true },
+        formatter: { enabled: false },
+        linter: { enabled: true, rules: { style: { useConst: "error" } } },
+      }),
+    );
+    writeFileSync(
+      join(dir, "AGENTS.md"),
+      [
+        "# Demo",
+        "- Always use single quotes in TypeScript.",
+        "- Never use `var` in source files.",
+        "- Always use `const` over `let`.",
+        "- Sort imports alphabetically.",
+      ].join("\n"),
+    );
+
+    const res = runCli(["doctor", dir, "--no-traces"]);
+    expect(res.exitCode).toBe(0);
+    const doc = JSON.parse(res.stdout);
+    const byPath = new Map(
+      doc.checks
+        .filter((c: { code: string }) => c.code.startsWith("prose."))
+        .map((c: { path?: string; code: string }) => [c.path, c.code]),
+    );
+    expect(byPath.get("AGENTS.md:2")).toBe("prose.enforceable.lint-or-type");
+    expect(byPath.get("AGENTS.md:3")).toBe("prose.enforceable.lint-or-type");
+    expect(byPath.get("AGENTS.md:4")).toBe("prose.duplicate-enforced");
+    expect(byPath.get("AGENTS.md:5")).toBe("prose.duplicate-enforced");
+  });
 });
 
 describe("trace heuristics & parser fixes", () => {

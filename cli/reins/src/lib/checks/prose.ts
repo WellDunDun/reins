@@ -48,9 +48,17 @@ const ENFORCEABLE_PATTERNS: ProseRulePattern[] = [
     id: "use-const",
     capability: "use-const",
     target: "lint-or-type",
-    pattern: /\b(?:always|prefer)\s+(?:use\s+)?`?const`?\s+over\s+`?let`?|\bnever\s+use\s+`?var`?\b/i,
-    reason: "Variable declaration style stated in prose",
-    fix: (ctx) => `Enforce useConst / noVar in ${ctx.linterName}, then delete this prose line.`,
+    pattern: /\b(?:always|prefer)\s+(?:use\s+)?`?const`?\s+over\s+`?let`?\b/i,
+    reason: "Variable `const` preference stated in prose",
+    fix: (ctx) => `Enforce useConst in ${ctx.linterName}, then delete this prose line.`,
+  },
+  {
+    id: "no-var",
+    capability: "no-var",
+    target: "lint-or-type",
+    pattern: /\b(?:never|don'?t|do not|forbid|avoid|no)\s+(?:use\s+)?`?var`?\b/i,
+    reason: "`var` ban stated in prose",
+    fix: (ctx) => `Enforce noVar in ${ctx.linterName}, verify it fails on a violation, then delete this prose line.`,
   },
   {
     id: "default-export",
@@ -61,14 +69,38 @@ const ENFORCEABLE_PATTERNS: ProseRulePattern[] = [
       `Enforce no-default-export in ${ctx.linterName} with an error naming named exports, then delete this prose line.`,
   },
   {
-    id: "formatting-prose",
-    capability: "formatter",
+    id: "import-sorting",
+    capability: "organize-imports",
     target: "lint-or-type",
-    pattern:
-      /\b(?:use|always\s+use|prefer)\s+(?:single|double)\s+quotes\b|\b(?:2|4)[\s-]space\s+indent|\b(?:always|never)\s+use\s+semicolons\b|\bsort\s+imports?\s+alphabetically\b/i,
-    reason: "Formatting or import-sorting rule stated in prose",
+    pattern: /\bsort\s+imports?\s+alphabetically\b|\bkeep\s+imports?\s+sorted\b/i,
+    reason: "Import-sorting rule stated in prose",
+    fix: (ctx) => `Enable automated import sorting in ${ctx.linterName}, then delete this prose line.`,
+  },
+  {
+    id: "formatting-quotes-single",
+    capability: "quotes-single",
+    target: "lint-or-type",
+    pattern: /\b(?:use|always\s+use|prefer)\s+single\s+quotes\b/i,
+    reason: "Single-quote formatting rule stated in prose",
     fix: (ctx) =>
-      `Configure formatting and import sorting in ${ctx.linterName} / formatter config, then delete this prose line.`,
+      `Configure quoteStyle: "single" in ${ctx.linterName} / formatter config, then delete this prose line.`,
+  },
+  {
+    id: "formatting-quotes-double",
+    capability: "quotes-double",
+    target: "lint-or-type",
+    pattern: /\b(?:use|always\s+use|prefer)\s+double\s+quotes\b/i,
+    reason: "Double-quote formatting rule stated in prose",
+    fix: (ctx) =>
+      `Configure quoteStyle: "double" in ${ctx.linterName} / formatter config, then delete this prose line.`,
+  },
+  {
+    id: "formatting-prose",
+    target: "lint-or-type",
+    pattern: /\b(?:2|4)[\s-]space\s+indent|\b(?:always|never)\s+use\s+semicolons\b/i,
+    reason: "Formatting rule stated in prose",
+    fix: (ctx) =>
+      `Configure indentation/semicolons in ${ctx.linterName} / formatter config, then delete this prose line.`,
   },
   {
     id: "secret-commit-prose",
@@ -100,6 +132,50 @@ const ALREADY_LINKED_TO_ENFORCER_RE =
 const META_POLICY_RE =
   /\binstead of (?:adding more )?prose\b|\benforce(?:d)? (?:it )?with a lint|\blink the check here\b/i;
 
+function isRuleActive(val: unknown): boolean {
+  if (val === "error" || val === "warn") return true;
+  if (typeof val === "object" && val !== null && "level" in val) {
+    const lvl = (val as { level?: unknown }).level;
+    return lvl === "error" || lvl === "warn";
+  }
+  return false;
+}
+
+function parseBiomeCapabilities(biomePath: string, enforcedCapabilities: Set<string>): void {
+  try {
+    // Strip simple line comments so biome.jsonc parses cleanly too.
+    const raw = readFileSync(biomePath, "utf-8").replace(/^\s*\/\/.*$/gm, "");
+    const cfg = JSON.parse(raw) as {
+      organizeImports?: { enabled?: boolean };
+      formatter?: { enabled?: boolean };
+      javascript?: { formatter?: { quoteStyle?: string } };
+      linter?: {
+        enabled?: boolean;
+        rules?: {
+          suspicious?: Record<string, unknown>;
+          style?: Record<string, unknown>;
+        };
+      };
+    };
+
+    if (cfg.linter?.enabled !== false) {
+      if (isRuleActive(cfg.linter?.rules?.suspicious?.noExplicitAny)) enforcedCapabilities.add("no-any");
+      if (isRuleActive(cfg.linter?.rules?.style?.useConst)) enforcedCapabilities.add("use-const");
+      if (isRuleActive(cfg.linter?.rules?.style?.noVar)) enforcedCapabilities.add("no-var");
+    }
+    if (cfg.organizeImports?.enabled === true) {
+      enforcedCapabilities.add("organize-imports");
+    }
+    if (cfg.formatter?.enabled === true) {
+      const quoteStyle = cfg.javascript?.formatter?.quoteStyle;
+      if (quoteStyle === "single") enforcedCapabilities.add("quotes-single");
+      if (quoteStyle === "double") enforcedCapabilities.add("quotes-double");
+    }
+  } catch {
+    // ignore unreadable or non-JSONC config
+  }
+}
+
 function detectRepoEnforcementContext(targetDir: string): RepoEnforcementContext {
   const enforcedCapabilities = new Set<string>();
   let linterName = "your linter (biome / oxlint / eslint / ruff)";
@@ -112,16 +188,7 @@ function detectRepoEnforcementContext(targetDir: string): RepoEnforcementContext
 
   if (biomePath) {
     linterName = "biome.json";
-    try {
-      const content = readFileSync(biomePath, "utf-8");
-      if (/"noExplicitAny"\s*:\s*"(?:error|warn)"/.test(content)) enforcedCapabilities.add("no-any");
-      if (/"useConst"\s*:\s*"(?:error|warn)"/.test(content)) enforcedCapabilities.add("use-const");
-      if (/"formatter"\s*:/.test(content) || /"organizeImports"\s*:/.test(content)) {
-        enforcedCapabilities.add("formatter");
-      }
-    } catch {
-      // ignore unreadable config
-    }
+    parseBiomeCapabilities(biomePath, enforcedCapabilities);
   } else if (existsSync(join(targetDir, "tools", "oxlint")) || existsSync(join(targetDir, ".oxlintrc.json"))) {
     linterName = "oxlint";
   } else if (
@@ -132,7 +199,6 @@ function detectRepoEnforcementContext(targetDir: string): RepoEnforcementContext
     linterName = "eslint";
   } else if (existsSync(join(targetDir, "ruff.toml")) || existsSync(join(targetDir, ".ruff.toml"))) {
     linterName = "ruff";
-    enforcedCapabilities.add("formatter");
   }
 
   const hasHooks =
