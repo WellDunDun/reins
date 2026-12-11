@@ -12,7 +12,7 @@ export interface HarnessCheck {
 
 export type HarnessName = "claude-code" | "codex";
 export type EvidenceState = "verified" | "exploratory";
-export type GraduationTarget = "hook-or-script" | "agents-md" | "local-recall";
+export type GraduationTarget = "lint-or-type" | "hook-or-script" | "agents-md" | "local-recall";
 
 export interface ErrorRecoveryArc {
   arc_id: string;

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { inspectInstructions } from "../checks/instructions";
 import { inspectMechanical } from "../checks/mechanical";
+import { inspectEnforceableProse } from "../checks/prose";
 import { buildTracesReport } from "../traces/analyzer";
 import { syncTraceIndex } from "../traces/index-store";
 import { canonicalProjectName, matchesTargetRepo } from "../traces/parser";
@@ -22,7 +23,11 @@ export function buildDoctorReport(options: DoctorOptions): DoctorReport {
   const projectName = canonicalProjectName(targetDir) || basename(targetDir);
   const tracesEnabled = options.traces !== false;
 
-  const checks: HarnessCheck[] = [...inspectInstructions(targetDir), ...inspectMechanical(targetDir)];
+  const checks: HarnessCheck[] = [
+    ...inspectInstructions(targetDir),
+    ...inspectEnforceableProse(targetDir),
+    ...inspectMechanical(targetDir),
+  ];
 
   let traceSummary: DoctorReport["trace_summary"];
 

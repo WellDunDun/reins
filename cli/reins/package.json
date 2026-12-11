@@ -1,7 +1,7 @@
 {
   "name": "reins-cli",
-  "version": "0.2.0",
-  "description": "Evidence-driven harness engineering CLI — lean AGENTS.md checks, hooks & back-pressure, and trace-mined recurring fixes from Claude Code & Codex",
+  "version": "0.3.0",
+  "description": "Evidence-driven harness engineering CLI — prose-to-lint auditing, lean AGENTS.md checks, hooks, and trace-mined fixes from Claude Code & Codex",
   "type": "module",
   "license": "MIT",
   "author": "Daniel Petro",

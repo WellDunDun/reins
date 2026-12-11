@@ -252,6 +252,74 @@ describe("reins doctor (static instructions + mechanical checks)", () => {
       "escapes target repository",
     );
   });
+
+  test("flags mechanically enforceable prose and duplicate lint prose while sparing linked enforcers", () => {
+    const dir = makeTempDir("prose-audit-");
+    writeFileSync(
+      join(dir, "biome.json"),
+      JSON.stringify({ linter: { rules: { suspicious: { noExplicitAny: "error" } } }, formatter: { enabled: true } }),
+    );
+    writeFileSync(
+      join(dir, "AGENTS.md"),
+      [
+        "# Demo Repo",
+        "- Never import internal modules from `src/db/raw`.",
+        "- Never use `any` types in TypeScript files.",
+        "- Never commit `.env` or credentials; see [staged Gitleaks check](.husky/pre-commit).",
+        "- Do not run `git push --force` on release branches.",
+        "- Escalate pricing changes to a human.",
+      ].join("\n"),
+    );
+
+    const res = runCli(["doctor", dir, "--no-traces"]);
+    expect(res.exitCode).toBe(0);
+    const doc = JSON.parse(res.stdout);
+    const proseChecks = doc.checks.filter((c: { code: string }) => c.code.startsWith("prose."));
+    const codes = proseChecks.map((c: { code: string; path?: string }) => `${c.code}@${c.path}`);
+
+    expect(codes).toContain("prose.enforceable.lint-or-type@AGENTS.md:2");
+    expect(codes).toContain("prose.duplicate-enforced@AGENTS.md:3");
+    expect(codes).toContain("prose.enforceable.hook-or-script@AGENTS.md:5");
+    // Line 4 links directly to `.husky/pre-commit` enforcer -> must NOT be flagged.
+    expect(codes.some((c: string) => c.endsWith("AGENTS.md:4"))).toBe(false);
+    // Line 6 is an irreducible judgment call -> must NOT be flagged.
+    expect(codes.some((c: string) => c.endsWith("AGENTS.md:6"))).toBe(false);
+  });
+
+  test("does not mark prose as duplicate when Biome formatter is disabled or noVar is unset", () => {
+    const dir = makeTempDir("prose-strict-biome-");
+    writeFileSync(
+      join(dir, "biome.json"),
+      JSON.stringify({
+        organizeImports: { enabled: true },
+        formatter: { enabled: false },
+        linter: { enabled: true, rules: { style: { useConst: "error" } } },
+      }),
+    );
+    writeFileSync(
+      join(dir, "AGENTS.md"),
+      [
+        "# Demo",
+        "- Always use single quotes in TypeScript.",
+        "- Never use `var` in source files.",
+        "- Always use `const` over `let`.",
+        "- Sort imports alphabetically.",
+      ].join("\n"),
+    );
+
+    const res = runCli(["doctor", dir, "--no-traces"]);
+    expect(res.exitCode).toBe(0);
+    const doc = JSON.parse(res.stdout);
+    const byPath = new Map(
+      doc.checks
+        .filter((c: { code: string }) => c.code.startsWith("prose."))
+        .map((c: { path?: string; code: string }) => [c.path, c.code]),
+    );
+    expect(byPath.get("AGENTS.md:2")).toBe("prose.enforceable.lint-or-type");
+    expect(byPath.get("AGENTS.md:3")).toBe("prose.enforceable.lint-or-type");
+    expect(byPath.get("AGENTS.md:4")).toBe("prose.duplicate-enforced");
+    expect(byPath.get("AGENTS.md:5")).toBe("prose.duplicate-enforced");
+  });
 });
 
 describe("trace heuristics & parser fixes", () => {
@@ -686,7 +754,7 @@ describe("trace heuristics & parser fixes", () => {
     expect(computeEvidenceMetrics(2, 1).evidence_state).toBe("verified");
   });
 
-  test("classifies graduation targets (hook-or-script vs local-recall vs agents-md)", () => {
+  test("classifies graduation targets (lint-or-type vs hook-or-script vs local-recall vs agents-md)", () => {
     const base = {
       arc_id: "1",
       session_id: "s1",
@@ -701,6 +769,13 @@ describe("trace heuristics & parser fixes", () => {
       recovery_outcome: "ok",
     };
     expect(classifyGraduation(base).target).toBe("hook-or-script");
+    expect(
+      classifyGraduation({
+        ...base,
+        error_signature: "error TS2322: Type 'string' is not assignable to type 'number'",
+        recovery_input: "npm run typecheck",
+      }).target,
+    ).toBe("lint-or-type");
     expect(
       classifyGraduation({
         ...base,

@@ -1,6 +1,6 @@
 {
   "name": "reins",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Evidence-driven harness engineering CLI — lean AGENTS.md checks, hooks & back-pressure, and trace-mined recurring fixes",
   "scripts": {
     "dev": "cd cli/reins && bun --watch src/index.ts",

@@ -7,7 +7,7 @@ import { runRecall } from "./lib/commands/recall";
 import { runTraces } from "./lib/commands/traces";
 import type { HarnessName } from "./lib/types";
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 
 function printHelp(): void {
   const help = `reins v${VERSION} — Evidence-Driven Harness Engineering CLI
@@ -16,7 +16,7 @@ USAGE:
   reins <command> [options]
 
 COMMANDS:
-  doctor [path]       Check lean AGENTS.md links/parity, hooks & back-pressure, and trace-backed failures
+  doctor [path]       Check lean AGENTS.md links/parity, enforceable prose-to-lint rules, hooks, and trace failures
   traces [path]       Mine local Claude Code & Codex traces for verified fixes, corrections & doc drift
   recall <query>      Fast local BM25 recall of verified error -> recovery fixes and developer corrections
   mcp                 Start the zero-dependency MCP stdio server (reins_recall_fix, reins_doctor)
