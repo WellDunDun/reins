@@ -5,7 +5,7 @@ import { loadTraceCache, recallFromEpisodes, syncTraceIndex } from "../traces/in
 import { buildDoctorReport } from "./doctor";
 
 const PROTOCOL_VERSION = "2024-11-05";
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.3.0";
 
 const TOOLS = [
   {

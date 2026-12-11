@@ -71,10 +71,13 @@ export function computeEvidenceMetrics(supportSessions: number, projectDiversity
 }
 
 /**
- * Modern Harness Engineering graduation rule:
- *   1. Deterministic build/lint/codegen prerequisites -> `hook-or-script` (mechanical enforcement first)
- *   2. Machine/network/git transport quirks -> `local-recall` (do NOT bloat AGENTS.md)
- *   3. Non-obvious repo workflow commands/flags -> `agents-md` (1 concise line)
+ * Structural graduation ladder (aligned with encode-lessons-in-structure / no-prose):
+ *   1. Type, import, lint, AST, or schema violations -> `lint-or-type`
+ *      (enforce via type or lint rule whose error names the replacement, prove it fails, delete prose)
+ *   2. Repeatable build/codegen/test prerequisites -> `hook-or-script`
+ *      (enforce mechanically in the script or PreToolUse/PostToolUse hook, delete prose)
+ *   3. Machine/network/git transport quirks -> `local-recall` (keep out of AGENTS.md completely)
+ *   4. Irreducible repo judgment calls -> `agents-md` (1 concise line; delete once structurally enforced)
  */
 export function classifyGraduation(arc: ErrorRecoveryArc): { target: GraduationTarget; reason: string } {
   const combined = `${arc.error_signature} ${arc.failed_input} ${arc.recovery_input}`.toLowerCase();
@@ -91,20 +94,28 @@ export function classifyGraduation(arc: ErrorRecoveryArc): { target: GraduationT
   }
 
   if (
-    /cannot find module|are stale|generate:|build:|schema|lint|typecheck|oxlint|biome|eslint|ruff|mypy|tsc|pytest|vitest/.test(
+    /error ts\d+|typeerror|syntaxerror|oxlint|biome|eslint|ruff|mypy|pyright|no-restricted-imports|import boundary|\blint\b/.test(
       combined,
     )
   ) {
     return {
+      target: "lint-or-type",
+      reason:
+        "Enforce via type constraint or lint rule whose error message names the replacement; prove it fails on a real violation, then delete any prose.",
+    };
+  }
+
+  if (/cannot find module|are stale|generate:|build:|schema|vitest|pytest|cargo test/.test(combined)) {
+    return {
       target: "hook-or-script",
       reason:
-        "Repeatable build/check prerequisite — enforce mechanically in the script or a PreToolUse/PostToolUse hook.",
+        "Repeatable build/check prerequisite — enforce mechanically in the script or a PreToolUse/PostToolUse hook, then delete any duplicate prose.",
     };
   }
 
   return {
     target: "agents-md",
-    reason: "Non-obvious repo workflow fact — add one concise line to AGENTS.md if verified across sessions.",
+    reason: "Irreducible repo workflow fact — add one concise line to AGENTS.md only if it cannot be enforced in code.",
   };
 }
 

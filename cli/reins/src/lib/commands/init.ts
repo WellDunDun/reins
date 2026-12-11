@@ -76,8 +76,8 @@ Keep this file concise (<60 lines). Put deterministic style/safety rules in lint
 
 ## Boundaries
 
-- Do not commit credentials, tokens, or local environment files.
-- Prefer mechanical checks (hooks, lint rules, test assertions) over adding more prose here.
+- Enforce secret scanning and destructive-command guards mechanically (pre-commit / Claude PreToolUse hooks) rather than relying on prose.
+- Keep only irreducible judgment calls here; delete any prose once a lint rule, type, or test enforces it.
 `;
 }
 

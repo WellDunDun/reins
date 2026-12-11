@@ -1,6 +1,6 @@
 ---
 name: Reins
-description: Evidence-driven harness engineering CLI skill for checking lean AGENTS.md links/parity, mechanical hooks & back-pressure, mining Claude Code & Codex traces for verified recurring fixes, and live error->fix recall.
+description: Evidence-driven harness engineering CLI skill for prose-to-lint auditing, lean AGENTS.md links/parity, mechanical hooks & back-pressure, mining Claude Code & Codex traces for verified recurring fixes, and live error->fix recall.
 ---
 
 # Reins v2
@@ -9,7 +9,8 @@ Use the Reins CLI to keep a repository's agent harness lean, mechanically enforc
 
 ## Use When
 
-- Checking a repo's `AGENTS.md` hygiene (broken local links, context bloat, `CLAUDE.md` parity) and mechanical enforcement (linters, hooks, fast test/typecheck back-pressure, CI)
+- Auditing `AGENTS.md` / `CLAUDE.md` / `.claude/rules/` for broken links, context bloat, `CLAUDE.md` parity, or **enforceable / duplicate prose that belongs in a lint rule or hook**
+- Converting recurring mistakes or flagged prose into deterministic checks (architecture → types → lint rules whose error names the replacement → hooks/scripts → tests) and deleting the replaced prose
 - Mining local Claude Code and Codex traces for verified recurring failures, developer corrections, or static-doc drift (`reins traces .`, `reins doctor .`)
 - Looking up a previously solved recurring error before burning turns guessing (`reins recall "<error>"`)
 - Bootstrapping a minimal `AGENTS.md` + `CLAUDE.md` symlink (`reins init .`)
@@ -26,7 +27,7 @@ All commands output deterministic JSON by default. **Always parse JSON output** 
 ## Core Commands
 
 ```bash
-# Full harness check: instructions + mechanical hooks/back-pressure + local trace evidence
+# Full harness check: lean AGENTS.md + prose-to-lint audit + hooks/back-pressure + local trace evidence
 reins doctor .
 
 # Static CI check (skips local traces)
@@ -48,18 +49,20 @@ reins mcp
 reins init .
 ```
 
-## Graduation Priority (Never Bloat `AGENTS.md`)
+## Structural Enforcement Ladder (Never Leave Duplicate Prose)
 
-When `reins doctor` or `reins traces` surfaces a `verified` recurring failure (≥2 independent sessions):
+When `reins doctor` flags enforceable/duplicate prose or `reins traces` surfaces a `verified` recurring failure (≥2 independent sessions):
 
-1. **`hook-or-script` (Preferred):** Fix the script, lint rule, or Claude/git hook so the failure cannot recur.
-2. **`agents-md` (Second):** Add a single concise invariant line to `AGENTS.md` only for non-obvious repo facts.
-3. **`local-recall` (Keep out of `AGENTS.md`):** Leave machine/network/transport quirks (e.g. `git -c http.postBuffer=...`) in local recall (`reins recall` / `reins mcp`).
+1. **Architecture / Types / Lint rule (`lint-or-type`, Preferred):** Make the mistake impossible or add a lint rule whose error message names the replacement. Prove it fails on a real violation, then **delete the replaced prose**.
+2. **Hook or Script (`hook-or-script`):** Enforce repeatable build/codegen/verification prerequisites in the check script or a `PreToolUse`/`PostToolUse`/git hook, then delete any duplicate prose.
+3. **`AGENTS.md` (`agents-md`):** Keep only irreducible judgment calls as a concise line. Drop the rule once structurally enforced.
+4. **Live Recall (`local-recall`):** Keep machine/network/transport quirks (e.g. `git -c http.postBuffer=...`) out of `AGENTS.md` entirely and serve them via `reins recall` / `reins mcp`.
 
 ## Workflow Routing
 
 | Trigger | Workflow | File |
 | :--- | :--- | :--- |
-| doctor, check harness, audit links, hooks | Doctor | `Workflows/Doctor.md` |
+| doctor, check harness, audit links, prose audit, hooks | Doctor | `Workflows/Doctor.md` |
+| enforce, convert prose to lint, fix recurring mistake, delete dead prose | Enforce | `Workflows/Enforce.md` |
 | traces, harvest, doc drift, recurring failures, export skill | Traces | `Workflows/Traces.md` |
 | recall, have we seen this error before, fix lookup | Recall | `Workflows/Recall.md` |

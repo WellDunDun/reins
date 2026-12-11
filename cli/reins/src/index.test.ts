@@ -252,6 +252,39 @@ describe("reins doctor (static instructions + mechanical checks)", () => {
       "escapes target repository",
     );
   });
+
+  test("flags mechanically enforceable prose and duplicate lint prose while sparing linked enforcers", () => {
+    const dir = makeTempDir("prose-audit-");
+    writeFileSync(
+      join(dir, "biome.json"),
+      JSON.stringify({ linter: { rules: { suspicious: { noExplicitAny: "error" } } }, formatter: { enabled: true } }),
+    );
+    writeFileSync(
+      join(dir, "AGENTS.md"),
+      [
+        "# Demo Repo",
+        "- Never import internal modules from `src/db/raw`.",
+        "- Never use `any` types in TypeScript files.",
+        "- Never commit `.env` or credentials; see [staged Gitleaks check](.husky/pre-commit).",
+        "- Do not run `git push --force` on release branches.",
+        "- Escalate pricing changes to a human.",
+      ].join("\n"),
+    );
+
+    const res = runCli(["doctor", dir, "--no-traces"]);
+    expect(res.exitCode).toBe(0);
+    const doc = JSON.parse(res.stdout);
+    const proseChecks = doc.checks.filter((c: { code: string }) => c.code.startsWith("prose."));
+    const codes = proseChecks.map((c: { code: string; path?: string }) => `${c.code}@${c.path}`);
+
+    expect(codes).toContain("prose.enforceable.lint-or-type@AGENTS.md:2");
+    expect(codes).toContain("prose.duplicate-enforced@AGENTS.md:3");
+    expect(codes).toContain("prose.enforceable.hook-or-script@AGENTS.md:5");
+    // Line 4 links directly to `.husky/pre-commit` enforcer -> must NOT be flagged.
+    expect(codes.some((c: string) => c.endsWith("AGENTS.md:4"))).toBe(false);
+    // Line 6 is an irreducible judgment call -> must NOT be flagged.
+    expect(codes.some((c: string) => c.endsWith("AGENTS.md:6"))).toBe(false);
+  });
 });
 
 describe("trace heuristics & parser fixes", () => {
@@ -686,7 +719,7 @@ describe("trace heuristics & parser fixes", () => {
     expect(computeEvidenceMetrics(2, 1).evidence_state).toBe("verified");
   });
 
-  test("classifies graduation targets (hook-or-script vs local-recall vs agents-md)", () => {
+  test("classifies graduation targets (lint-or-type vs hook-or-script vs local-recall vs agents-md)", () => {
     const base = {
       arc_id: "1",
       session_id: "s1",
@@ -701,6 +734,13 @@ describe("trace heuristics & parser fixes", () => {
       recovery_outcome: "ok",
     };
     expect(classifyGraduation(base).target).toBe("hook-or-script");
+    expect(
+      classifyGraduation({
+        ...base,
+        error_signature: "error TS2322: Type 'string' is not assignable to type 'number'",
+        recovery_input: "npm run typecheck",
+      }).target,
+    ).toBe("lint-or-type");
     expect(
       classifyGraduation({
         ...base,
