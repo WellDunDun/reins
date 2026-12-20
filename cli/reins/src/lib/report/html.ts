@@ -47,6 +47,7 @@ export interface VisualReportInput {
   proof?: ReturnType<typeof runProof>;
   traces?: ReportTraces;
   interventions?: ReadonlyArray<InterventionRecord>;
+  interventionsError?: boolean;
 }
 
 function escapeHtml(value: string | number): string {
@@ -200,6 +201,7 @@ function verdict({ doctor, proof, traces }: VisualReportInput): string {
   const unproven = proof ? proof.total - proof.proven : 0;
   const contradicted = traces?.deceptive_completions.filter((row) => row.kind === "contradicted_claim").length ?? 0;
   const loops = traces?.retry_loops.length ?? 0;
+  const spirals = traces?.correction_spirals ?? 0;
   const gaps = traces?.unused_skills.filter((row) => row.reason === "trigger_gap").length ?? 0;
   const facts = [
     failed ? plural(failed, "failing check") : "",
@@ -207,6 +209,7 @@ function verdict({ doctor, proof, traces }: VisualReportInput): string {
     warnings ? plural(warnings, "warning") : "",
     unproven ? plural(unproven, "unproven rule") : "",
     loops ? plural(loops, "retry loop") : "",
+    spirals ? plural(spirals, "correction spiral") : "",
     gaps ? plural(gaps, "trigger gap") : "",
   ].filter(Boolean);
   const [tone, label] = !doctor && !traces ? ["gray", "Partial data"] as const
@@ -449,8 +452,9 @@ function review(traces: ReportTraces): string {
   ].join("");
 }
 
-function ledger(records: VisualReportInput["interventions"]): string {
-  if (!records) {return empty("Intervention ledger unavailable. Check its format and permissions.");}
+function ledger(records: VisualReportInput["interventions"], failed?: boolean): string {
+  if (failed) {return empty("Intervention ledger unavailable. Check its format and permissions.");}
+  if (!records) {return empty("Select a repository to view its intervention ledger.");}
   return table("Interventions", ["Intervention", "Status", "Proof", "Baseline", "Latest", "Delta", "Verdict"],
     records.map((row) => {
       const latest = row.latest_measurement;
@@ -888,7 +892,7 @@ export function renderVisualReportHtml(data: VisualReportInput): string {
     { id: "skills", label: "Skills", title: "Why Skills Weren't Used", lede: "Every installed skill that never fired, classified by cause, with the recommended action.", body: traces ? skills(traces) : disabled },
     { id: "fixes", label: "Fixes", title: "Recurring Fixes & Retry Loops", lede: "Recoveries that held up across sessions, and loops that kept failing.", body: traces ? fixes(traces) : disabled },
     { id: "review", label: "Review", title: "Session Review", lede: "Disputed completion claims, corrections, doc drift and read hotspots.", body: traces ? review(traces) : disabled },
-    { id: "ledger", label: "Interventions", title: "Active Interventions Ledger", lede: "Violation rates before and after each intervention. Deltas are in percentage points.", body: ledger(interventions) },
+    { id: "ledger", label: "Interventions", title: "Active Interventions Ledger", lede: "Violation rates before and after each intervention. Deltas are in percentage points.", body: ledger(interventions, data.interventionsError) },
   ];
   const tabs = [{ id: "overview", label: "Overview" }, ...sections].map(({ id, label }) => {
     const count = tabCount(id, data);

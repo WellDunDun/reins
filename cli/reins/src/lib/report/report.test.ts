@@ -291,6 +291,10 @@ describe("offline harness dashboard", () => {
       "No retry loops", "No interventions recorded", "Select a repository"]) {expect(html).toContain(text);}
     expect(html).not.toMatch(/NaN|Infinity|undefined/);
     expect(renderVisualReportHtml(base)).toContain("Trace collection disabled");
+    expect(renderVisualReportHtml({ ...base, scope: "all", traces: emptyTraces() }))
+      .toContain("Select a repository to view its intervention ledger.");
+    expect(renderVisualReportHtml({ ...base, traces: { ...emptyTraces(), correction_spirals: 2 } }))
+      .toContain("2 correction spirals");
   });
 });
 

@@ -40,6 +40,7 @@ import {
   parsePiSession,
   parseTraceFile,
   redactText,
+  resolveDominantRepoCwd,
   unwrapCodexInput,
   unwrapToolOutput,
 } from "./lib/traces/parser";
@@ -3031,5 +3032,16 @@ describe("executable enforcement and intervention CLI", () => {
     expect(untrustedPayload.summary.rules_total).toBe(0);
     expect(untrustedPayload.summary.rules_proven).toBe(0);
     rmSync(String(untrustedPayload.output_path), { force: true });
+
+    // 5. CodeRabbit review regressions: root-anchored temp dirs, enclosing .git root, instruction-only goals
+    expect(resolveDominantRepoCwd("/home/dev/tmp/repo-a", ["/Users/dev/Documents/GitHub/other/a.ts"])).toBe("/home/dev/tmp/repo-a");
+    expect(resolveDominantRepoCwd("/tmp/scratch-1", [join(REPO_ROOT, "cli", "reins", "src", "index.ts")])).toBe(REPO_ROOT);
+
+    const instrOnlyEpisodes = Array.from({ length: 5 }, (_, idx) => ({
+      ...makeEp(`instr-${idx}`, "v05-demo", [], false),
+      goal: "# AGENTS.md instructions for /work/demo\nAvailable skill: stripe-billing",
+    }));
+    const instrPruning = analyzeOfflinePruning(instrOnlyEpisodes, discoverInstalledRepoSkills(repoDir));
+    expect(instrPruning.unused_skills.find((u) => u.skill === "stripe-billing")?.reason).toBe("no_relevant_tasks");
   });
 });

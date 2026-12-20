@@ -66,19 +66,21 @@ export function buildVisualReport(options: ReportOptions) {
   const proofOptions = { path: targetDir, trustConfig: options.trustConfig };
   const proof = !isAll && hasDirectory && options.includeProof !== false ? runProof(proofOptions) : undefined;
   let interventions: VisualReportInput["interventions"];
+  let interventionsError = false;
   if (!isAll || options.ledgerPath) {
     try {
       interventions = loadInterventions({ targetDir, ledgerPath: options.ledgerPath });
     } catch {
-      // Preserve the distinction between a corrupt ledger and an empty one.
+      // Preserve the distinction between a corrupt ledger and an intentionally omitted one.
       interventions = undefined;
+      interventionsError = true;
     }
   }
   const project = isAll ? "all repositories" : (doctor?.project ?? basename(targetDir));
   const scope = isAll ? "all" : "repo";
   const outputPath = resolve(options.outPath ?? defaultReportPath(project, isAll));
   const html = renderVisualReportHtml({
-    project, scope, generatedAt: new Date().toISOString(), doctor, proof, traces, interventions,
+    project, scope, generatedAt: new Date().toISOString(), doctor, proof, traces, interventions, interventionsError,
   });
   if (options.writeFile !== false) {writeReport(outputPath, html);}
   const skills = traces?.unused_skills ?? [];

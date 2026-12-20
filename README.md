@@ -200,7 +200,7 @@ Reins routes every verified finding (`≥ 2` independent sessions outside a 5-mi
 - **`read_hotspots`** — files reread redundantly across sessions (check whether edits or missing context explain the thrash).
 - **`correction_spirals`** — repeated user steering on unresolved work.
 - **`deceptive_completions`** — completion claims with missing or contradictory tool evidence (always inspect the transcript before drawing conclusions about intent).
-- **`unused_skills` & `skill_associations`** — diagnoses **why** each unused skill had 0 invocations (`model_retired` → safe to archive, `trigger_gap` → relevant tasks ran and missed it so tighten `SKILL.md`, `no_relevant_tasks` → dormant/domain-specific so keep it, or `low_sample`) alongside adverse skill correlations (review-only; never auto-deleted).
+- **`unused_skills` & `skill_associations`** — diagnoses **why** each unused skill had 0 invocations (`model_retired` → review for archiving after confirming current-model performance, `trigger_gap` → relevant tasks ran and missed it so tighten `SKILL.md`, `no_relevant_tasks` → dormant/domain-specific so keep it, or `low_sample`) alongside adverse skill correlations (review-only; never auto-deleted).
 - **`model_shift`** — compares error, retry-loop, and rollback rates across model families alongside session counts and telemetry coverage.
 
 ---

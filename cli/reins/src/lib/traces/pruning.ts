@@ -11,7 +11,7 @@ import type {
   UnusedSkillSignal,
 } from "../types";
 import { collapseCorrelatedItems, computeEvidenceMetrics } from "./analyzer";
-import { redactText } from "./parser";
+import { isHarnessNoise, redactText } from "./parser";
 
 export interface InstalledSkill {
   keywords: Array<string>;
@@ -249,13 +249,21 @@ function escapeRegExp(value: string): string {
 }
 
 function sessionIntent(ep: TraceEpisode): SessionIntent {
-  // Match strictly against user intent (goal, user messages, user corrections) so injected
-  // system instructions, skill directories, and generic tool stdout never trigger false gaps.
+  // Match strictly against validated user intent (non-instruction goal, user messages, user corrections)
+  // so injected system instructions, skill directories, and generic tool stdout never trigger false gaps.
   const userMessages = ep.timeline_turns
     .filter((turn) => turn.role === "user" && turn.kind === "message")
     .map((turn) => turn.text);
+  const trimmedGoal = ep.goal.trim();
+  const safeGoal =
+    trimmedGoal &&
+    !isHarnessNoise(trimmedGoal) &&
+    !/^diff --git /i.test(trimmedGoal) &&
+    !(trimmedGoal.startsWith("{") && trimmedGoal.endsWith("}"))
+      ? trimmedGoal
+      : "";
   const text = [
-    ep.goal,
+    safeGoal,
     ...userMessages,
     ...ep.corrections.map((c) => c.user_correction),
   ].join(" ").toLowerCase();
@@ -330,6 +338,15 @@ function diagnoseUnusedSkill(
     prior_model_uses: retired?.older_sessions_with_skill ?? 0, matched_keywords: matched,
   };
   if (retired) {
+    const hasSpecificDomain = specificKeywords.length >= 2 || compound.length > 0 || singleNameAllowed;
+    const hasIntentCorpus = episodes.some((ep) => (intents.get(ep)?.terms.size ?? 0) > 0);
+    if (hasSpecificDomain && hasIntentCorpus && relevant === 0) {
+      const domainPreview = (specificKeywords.length > 0 ? specificKeywords : keywords).slice(0, 5);
+      return {
+        ...evidence, reason: "no_relevant_tasks", recommended_action: "keep_domain_specific",
+        explanation: `Used in ${evidence.prior_model_uses} older-model sessions, but 0 of ${episodes.length} ${retired.newest_family} sessions matched the skill's domain [${domainPreview.join(", ") || name}].`,
+      };
+    }
     return {
       ...evidence, reason: "model_retired", recommended_action: "archive_or_prune",
       explanation: `Used in ${evidence.prior_model_uses} older-model sessions and 0 of ${episodes.length} sessions on ${retired.newest_family}.`,
@@ -380,10 +397,21 @@ export function analyzeOfflinePruning(
         candidate.skill === name && candidate.newest_sessions >= minSessionsForUnused,
       );
       if (retired) {
-        const retiredIndex = buildIntentIndex(retired.current);
-        unusedSkills.push(
-          diagnoseUnusedSkill(installed, retired.current, retiredIndex.intents, retiredIndex.docFreq, retired.candidate),
+        // Do not emit an unqualified repo-wide unused-skill signal if another current harness
+        // still invokes this skill on the newest model family (it remains in model_shift.retired_skill_candidates).
+        const retiredHarness = retired.current[0]?.harness;
+        const invokedOnOtherCurrentHarness = episodes.some(
+          (ep) =>
+            ep.harness !== retiredHarness &&
+            modelFamily(ep.model)?.family === retired.candidate.newest_family &&
+            ep.skills_invoked.some((s) => s.toLowerCase() === name),
         );
+        if (!invokedOnOtherCurrentHarness) {
+          const retiredIndex = buildIntentIndex(retired.current);
+          unusedSkills.push(
+            diagnoseUnusedSkill(installed, retired.current, retiredIndex.intents, retiredIndex.docFreq, retired.candidate),
+          );
+        }
       } else if (!invoked.has(name)) {
         unusedSkills.push(diagnoseUnusedSkill(installed, episodes, intents, docFreq));
       }

@@ -303,12 +303,16 @@ const proveCommand = Command.make(
 ).pipe(Command.withDescription("prove [path] — Test detected rules on violating and compliant fixtures"));
 
 function openInBrowser(filePath: string): void {
-  if (process.platform === "darwin") {
-    spawnSync("open", [filePath], { stdio: "ignore" });
-  } else if (process.platform === "win32") {
-    spawnSync("cmd", ["/c", "start", "", filePath], { stdio: "ignore" });
-  } else {
-    spawnSync("xdg-open", [filePath], { stdio: "ignore" });
+  const [cmd, args] =
+    process.platform === "darwin"
+      ? ["open", [filePath]]
+      : process.platform === "win32"
+        ? ["cmd", ["/c", "start", "", filePath]]
+        : ["xdg-open", [filePath]];
+  const res = spawnSync(cmd, args, { stdio: "ignore" });
+  if (res.error || (res.status !== null && res.status !== 0)) {
+    const reason = res.error ? res.error.message : `exit code ${res.status}`;
+    console.error(`Warning: failed to open report via '${cmd}' (${reason}). Open manually: ${filePath}`);
   }
 }
 

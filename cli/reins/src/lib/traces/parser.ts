@@ -221,7 +221,7 @@ export function matchesTargetRepo(episode: Pick<TraceEpisode, "project" | "cwd">
   return episode.project.toLowerCase() === targetName;
 }
 
-function isHarnessNoise(text: string): boolean {
+export function isHarnessNoise(text: string): boolean {
   for (const pattern of HARNESS_NOISE_PATTERNS) {
     if (pattern.test(text)) {return true;}
   }
@@ -1511,7 +1511,13 @@ export function parseCodexSession(filePath: string, redactPaths = true, config: 
 
         const unwrapped = unwrapCodexInput(rawInput);
         if (unwrapped !== rawInput.trim() && !args.workdir) {
-          const workdir = rawInput.match(/\bworkdir["']?\s*:\s*["'](\/[^"'\n]+)["']/)?.[1];
+          // Strip quoted `cmd` string literal before matching outer `workdir:` so a search term
+          // like `rg "workdir: '/repo-b'"` inside `cmd` never overrides the real workdir argument.
+          const withoutCmd = rawInput.replace(
+            /\bcmd["']?\s*:\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/,
+            "",
+          );
+          const workdir = withoutCmd.match(/\bworkdir["']?\s*:\s*["'](\/[^"'\n]+)["']/)?.[1];
           if (workdir) {args = { ...args, workdir };}
         }
         const toolName = rawTool === "exec" && unwrapped !== rawInput.trim() ? "shell" : rawTool;
@@ -1626,6 +1632,7 @@ function finalizeEpisode(input: EpisodeBuildInput): TraceEpisode | null {
 
   if (events.length === 0 && userMessages.length === 0) {return null;}
 
+  const executionCwd = initialCwd;
   const cwd = initialCwd && !SCRATCH_CWD_RE.test(initialCwd)
     ? initialCwd
     : resolveDominantRepoCwd(initialCwd, events.flatMap(rawWorkspacePaths));
@@ -1667,7 +1674,7 @@ function finalizeEpisode(input: EpisodeBuildInput): TraceEpisode | null {
     commands_run: [...new Set(commandsRun)].slice(0, 25),
     files_touched: [...filesTouched].slice(0, 25),
     skills_invoked: [...skillsInvoked].sort(),
-    ...sessionSignals(events, messages, userMessages, cwd, (s) => redactText(s, redactPaths)),
+    ...sessionSignals(events, messages, userMessages, executionCwd || cwd, (s) => redactText(s, redactPaths)),
     correction_spirals: spiralTurns(userMessages, config).size,
     retry_loops: retryLoops,
     rollback_events: rollbackEvents,
@@ -1682,11 +1689,31 @@ function finalizeEpisode(input: EpisodeBuildInput): TraceEpisode | null {
 const INTERNAL_HARNESS_PATH_RE =
   /^(?:\/(?:tmp|var\/folders|dev)(?:\/|$))|(?:^|\/)(?:\.gemini|\.t3\/userdata|\.claude|\.codex|\.cursor|\.pi|\.opencode|\.reins)(?:\/|$)/i;
 
+function findEnclosingGitRoot(startDir: string): string {
+  const home = homedir();
+  let current = resolve(startDir);
+  if (!existsSync(current)) {return "";}
+  for (let depth = 0; depth < 12; depth++) {
+    if (current === "/" || current === home) {break;}
+    if (existsSync(join(current, ".git"))) {return current;}
+    const parent = dirname(current);
+    if (parent === current) {break;}
+    current = parent;
+  }
+  return "";
+}
+
 function inferWorkspaceRootFromPath(rawPath: string): string {
   const cleaned = rawPath.trim().replaceAll(/^["']|["']$/g, "");
   if (!cleaned.startsWith("/")) {
     return "";
   }
+  if (INTERNAL_HARNESS_PATH_RE.test(cleaned)) {
+    return "";
+  }
+  const candidateDir = cleaned.endsWith("/") ? resolve(cleaned) : dirname(cleaned);
+  const gitRoot = findEnclosingGitRoot(candidateDir);
+  if (gitRoot) {return gitRoot;}
   const repoRoots: Array<RegExp> = [
     /^(.+?\/Documents\/GitHub\/[^/]+)(?:\/|$)/,
     /^(.+?\/\.t3\/worktrees\/[^/]+(?:\/[^/]+)?)(?:\/|$)/,
@@ -1699,13 +1726,10 @@ function inferWorkspaceRootFromPath(rawPath: string): string {
     const m = cleaned.match(re);
     if (m?.[1]) {return m[1];}
   }
-  if (INTERNAL_HARNESS_PATH_RE.test(cleaned)) {
-    return "";
-  }
-  return cleaned.endsWith("/") ? resolve(cleaned) : dirname(cleaned);
+  return candidateDir;
 }
 
-const SCRATCH_CWD_RE = /(?:^|\/)(?:\.t3\/scratch|tmp|var\/folders|private\/tmp)(?:\/|$)/i;
+const SCRATCH_CWD_RE = /^(?:\/(?:tmp|private\/tmp|var\/folders)(?:\/|$))|(?:^|\/)\.t3\/scratch(?:\/|$)/i;
 
 function rawWorkspacePaths({ args, toolName, inputText }: ToolEvent): Array<string> {
   const paths: Array<string> = [];
