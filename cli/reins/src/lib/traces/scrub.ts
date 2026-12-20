@@ -41,13 +41,16 @@ const PUBLIC_HOSTS = new Set([
 ]);
 
 const EXTRA_SECRET_PATTERNS: Array<[RegExp, string]> = [
-  [/-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]"],
+  [
+    /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/g,
+    "[REDACTED_PRIVATE_KEY]",
+  ],
   [/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_AWS_KEY]"],
   [/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED_GOOGLE_KEY]"],
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED_JWT]"],
   [/(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|rediss|amqps?|wss?):\/\/[^\s)"'<>]+/gi, "[REDACTED_URI]"],
   [
-    /(?<![A-Za-z0-9_])(["']?)([A-Z0-9_-]*(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY|CREDENTIAL|AUTH[_-]?HEADER|AUTHORIZATION))(?![A-Za-z0-9_])\1\s*([:=])\s*(?:(["'])[^"'\n]{6,}\4|[^\s,'";}\]]{6,})/gi,
+    /(?<![A-Za-z0-9_])(["']?)([A-Z0-9_-]*(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY|CREDENTIAL|AUTH[_-]?HEADER|AUTHORIZATION))(?![A-Za-z0-9_])\1\s*([:=])\s*(?:"(?:\\.|[^"\\\n]){6,}"|'(?:\\.|[^'\\\n]){6,}'|[^\s,'";}\]]{6,})/gi,
     "$1$2$1$3[REDACTED_SECRET]",
   ],
   [/\b[0-9a-f]{32,}\b/gi, "[REDACTED_HEX]"],

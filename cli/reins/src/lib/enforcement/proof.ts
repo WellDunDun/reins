@@ -380,7 +380,11 @@ const JS_FIXTURES: Partial<Record<ProofRuleKind, Fixture>> = {
   "no-unused-imports": { bad: 'import { sep } from "node:path";', good: 'export { sep } from "node:path";', diagnostic: /noUnusedImports|no-unused-imports/ },
   "prefer-const": { bad: "let value = 1;\nexport { value };", good: "const value = 1;\nexport { value };", diagnostic: /prefer-const|useConst/ },
   "no-default-export": { bad: "export default 1;", good: "export const value = 1;", diagnostic: /no-default-export|noDefaultExport/ },
-  "sort-imports": { bad: 'import "z";\nimport "a";', good: 'import "a";\nimport "z";', diagnostic: /sort-imports|organizeImports|import\/order|simple-import-sort/ },
+  "sort-imports": {
+    bad: 'import { z } from "z";\nimport { a } from "a";\nexport const out = [a, z];',
+    good: 'import { a } from "a";\nimport { z } from "z";\nexport const out = [a, z];',
+    diagnostic: /sort-imports|organizeImports|import\/order|simple-import-sort/,
+  },
 };
 
 const PY_FIXTURES: Partial<Record<ProofRuleKind, Fixture>> = {

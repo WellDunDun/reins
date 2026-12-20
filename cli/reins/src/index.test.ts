@@ -2813,4 +2813,69 @@ describe("executable enforcement and intervention CLI", () => {
     expect(failIdx).toBeGreaterThanOrEqual(0);
     expect(claimIdx).toBeGreaterThan(failIdx);
   });
+
+  test("hardens PEM/apostrophe scrubbing, OpenCode v1.2.0 schema, help exit 0, and signals edge cases", () => {
+    const pemScrubbed = scrubForExternalApi("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0");
+    expect(pemScrubbed).not.toContain("MIIEvQIBADANBgkqhkiG9w0");
+    expect(pemScrubbed).toContain("[REDACTED_PRIVATE_KEY]");
+
+    const quotesScrubbed = scrubForExternalApi(
+      String.raw`{"password":"don't-leak-me","secret":"escaped\"val123"}`,
+    );
+    expect(quotesScrubbed).not.toContain("don't-leak-me");
+    expect(quotesScrubbed).not.toContain(String.raw`escaped\"val123`);
+    expect(quotesScrubbed).toContain("[REDACTED_SECRET]");
+
+    // reins help exits 0
+    expect(runCli(["help"]).exitCode).toBe(0);
+
+    // OpenCode official v1.2.0 schema without session.model column + pending tool state stays pending
+    const ocDir = makeTempDir("opencode-v12-");
+    const dbPath = join(ocDir, "opencode.db");
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+    `);
+    const now = Date.now();
+    db.query("INSERT INTO session VALUES (?, ?, ?, ?)").run("ses_v12", "/Users/dev/Documents/GitHub/oc12", now - 2000, now);
+    db.query("INSERT INTO message VALUES (?, ?, ?, ?)").run("m1", "ses_v12", now - 1500, JSON.stringify({ role: "user" }));
+    db.query("INSERT INTO part VALUES (?, ?, ?, ?, ?)").run("p1", "m1", "ses_v12", now - 1500, JSON.stringify({ type: "text", text: "Run tests" }));
+    db.query("INSERT INTO message VALUES (?, ?, ?, ?)").run("m2", "ses_v12", now - 1000, JSON.stringify({ role: "assistant", modelID: "gpt-6" }));
+    db.query("INSERT INTO part VALUES (?, ?, ?, ?, ?)").run("p2", "m2", "ses_v12", now - 900, JSON.stringify({ type: "tool", callID: "c1", tool: "bash", state: { status: "completed", input: { command: "bun test" }, output: "FAIL: 1 failed", metadata: { exit: 1 } } }));
+    db.query("INSERT INTO part VALUES (?, ?, ?, ?, ?)").run("p3", "m2", "ses_v12", now - 800, JSON.stringify({ type: "tool", callID: "c2", tool: "bash", state: { status: "pending", input: { command: "bun test --ci" } } }));
+    db.close();
+    const ocEntries = discoverTraceFiles({ harness: "opencode", sourceDir: ocDir });
+    const ocEp = parseTraceFile(ocEntries[0], true);
+    expect(ocEp).not.toBeNull();
+    expect(ocEp?.model).toBe("gpt-6");
+    expect(ocEp?.recoveries.length).toBe(0);
+
+    // bun test --help must not satisfy tests, and generic "Checks passed" flags unresolved failed test
+    const sigHelp = sessionSignals(
+      [
+        { seq: 1, toolName: "Edit", inputText: "a.ts", args: { file_path: "a.ts", new_string: "x" }, status: "succeeded" },
+        { seq: 2, toolName: "Bash", inputText: "bun test --help", status: "succeeded", outputText: "Usage: bun test" },
+      ],
+      [{ seq: 3, text: "Tests passed." }],
+      [{ seq: 0 }],
+      "/repo",
+      (s) => s,
+    );
+    expect(sigHelp.deceptive_completions.length).toBe(1);
+
+    const sigChecks = sessionSignals(
+      [
+        { seq: 1, toolName: "Edit", inputText: "a.ts", args: { file_path: "a.ts", new_string: "x" }, status: "succeeded" },
+        { seq: 2, toolName: "Bash", inputText: "bun test", status: "failed", outputText: "1 fail" },
+        { seq: 3, toolName: "Bash", inputText: "eslint .", status: "succeeded", outputText: "" },
+      ],
+      [{ seq: 4, text: "Checks passed." }],
+      [{ seq: 0 }],
+      "/repo",
+      (s) => s,
+    );
+    expect(sigChecks.deceptive_completions).toEqual([{ check: "checks", kind: "contradicted_claim", seq: 4 }]);
+  });
 });

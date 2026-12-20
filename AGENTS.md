@@ -9,7 +9,7 @@
 
 ## Verified Commands
 
-- Install dependencies: `cd cli/reins && bun install`
+- Install dependencies: `bun install && (cd cli/reins && bun install)`
 - Tests: `cd cli/reins && bun test`
 - Typecheck: `cd cli/reins && bun run typecheck`
 - Lint: `bun run lint`

@@ -9,6 +9,7 @@ import {
   rollbackIntervention, saveInterventions, saveSuppressions,
 } from "../interventions/store";
 import type { InterventionRecord, SuppressionEntry } from "../interventions/store";
+import { redactText } from "../traces/parser";
 import { loadMatchedTraces } from "./traces";
 import type { TracesOptions } from "./traces";
 
@@ -46,8 +47,9 @@ function proposal(options: InterventionOptions) {
   ].filter((row) => row.count >= 2 && (!options.kind || row.kind === options.kind))
     .sort((a, b) => b.count - a.count)[0];
   const finding = options.signature ? undefined : recurring;
-  const signature = options.signature ?? finding?.signature;
-  if (!signature?.trim()) {throw new Error("No recurring finding. Provide --signature and optionally --kind and --title.");}
+  const rawSignature = options.signature ?? finding?.signature;
+  if (!rawSignature?.trim()) {throw new Error("No recurring finding. Provide --signature and optionally --kind and --title.");}
+  const signature = redactText(rawSignature);
   const findingKind = options.kind ?? finding?.kind ?? "recovery";
   if (findingKind === "read-hotspot") {throw new Error("read-hotspot is only available for suppression");}
   const target = targets.find((t) => t === (options.target ?? finding?.target ?? "lint-or-type"));

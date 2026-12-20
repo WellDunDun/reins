@@ -24,20 +24,22 @@ function detectCommands(targetDir: string): { install: string; test: string; lin
   if (existsSync(pkgPath)) {
     try {
       const pkg = parseJsonRecord(readFileSync(pkgPath, "utf8"));
-      const scripts = asRecord(pkg?.scripts) ?? {};
-      const runner =
-        existsSync(join(targetDir, "bun.lock")) || existsSync(join(targetDir, "bun.lockb"))
-          ? "bun"
-          : existsSync(join(targetDir, "pnpm-lock.yaml"))
-            ? "pnpm"
-            : "npm";
-      const run = runner === "npm" || runner === "bun" ? `${runner} run` : runner;
-      return {
-        install: `${runner} install`,
-        test: "test" in scripts ? `${run} test` : `${run} test # TODO: verify`,
-        lint: "lint" in scripts ? `${run} lint` : "# TODO: add linter script",
-        typecheck: "typecheck" in scripts ? `${run} typecheck` : "# TODO: add typecheck script",
-      };
+      if (pkg) {
+        const scripts = asRecord(pkg.scripts) ?? {};
+        const runner =
+          existsSync(join(targetDir, "bun.lock")) || existsSync(join(targetDir, "bun.lockb"))
+            ? "bun"
+            : existsSync(join(targetDir, "pnpm-lock.yaml"))
+              ? "pnpm"
+              : "npm";
+        const run = runner === "npm" || runner === "bun" ? `${runner} run` : runner;
+        return {
+          install: `${runner} install`,
+          test: "test" in scripts ? `${run} test` : `${run} test # TODO: verify`,
+          lint: "lint" in scripts ? `${run} lint` : "# TODO: add linter script",
+          typecheck: "typecheck" in scripts ? `${run} typecheck` : "# TODO: add typecheck script",
+        };
+      }
     } catch {
       // fallback below
     }

@@ -272,10 +272,10 @@ export function sessionSignals(
       const tokens = (cmd.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? []).map((t) => t.replace(/^(['"])(.*)\1$/, "$2"));
       const [op, ...rest] = tokens;
       if (op === "cd" && rest[0]) {base = resolve(base, rest[0]);}
+      const dest = cmd.match(/(?:^|\s)(?:>>?|tee(?: -a)?)\s*["']?([^\s"']+)/)?.[1];
+      if (dest) {access(base, dest, true);}
+      if (/^(touch|rm|mv|cp)$/.test(op) || /^sed -i/.test(cmd)) {access(base, rest.at(-1) ?? "", true);}
       if (status !== "failed") {
-        const dest = cmd.match(/(?:^|\s)(?:>>?|tee(?: -a)?)\s*["']?([^\s"']+)/)?.[1];
-        if (dest) {access(base, dest, true);}
-        if (/^(touch|rm|mv|cp)$/.test(op) || /^sed -i/.test(cmd)) {access(base, rest.at(-1) ?? "", true);}
         if (/^python[23]? -c /.test(cmd)) {
           for (const m of cmd.matchAll(/\bopen\(\s*(['"])([^'"\n]+)\1\s*(?:,\s*['"]r[bt]?['"]\s*)?\)/g))
             {access(base, m[2]);}
@@ -320,14 +320,16 @@ export function sessionSignals(
       const executable = cmd
         .replace(/^(?:(?:[A-Za-z_]\w*=\S+|env|time) )+/, "")
         .replace(/^(?:(?:npm|pnpm|yarn|bun) (?:run |exec )?|bunx |npx )/, "");
-      for (const key of checkNames)
-        {if (commands[key].test(cmd) || commands[key].test(executable) || (key === "tests" && /^test\b/.test(executable))) {
-          results.delete(key);
-          results.set(
-            key,
-            status === "failed" && (parts.length > 1 || cmd.includes("|")) ? "pending" : status,
-          );
-        }}
+      if (!/(?:^|\s)(?:--help|-h|--version|-V)(?:\s|$)/.test(cmd)) {
+        for (const key of checkNames)
+          {if (commands[key].test(cmd) || commands[key].test(executable) || (key === "tests" && /^test\b/.test(executable))) {
+            results.delete(key);
+            results.set(
+              key,
+              status === "failed" && (parts.length > 1 || cmd.includes("|")) ? "pending" : status,
+            );
+          }}
+      }
     }
   }
   let i = 0;
@@ -338,7 +340,12 @@ export function sessionSignals(
     const next = users[userIndex]?.seq ?? Number.POSITIVE_INFINITY;
     if ((events[i]?.seq ?? Number.POSITIVE_INFINITY) < next || messages[index + 1]?.seq < next) {continue;}
     for (const check of claims(message.text, observable && edited)) {
-      const result = check === "checks" ? [...results.values()].at(-1) : (results.get(check) ?? results.get("checks"));
+      const result =
+        check === "checks"
+          ? [...results.values()].includes("failed")
+            ? "failed"
+            : [...results.values()].at(-1)
+          : (results.get(check) ?? results.get("checks"));
       if (!result || result === "failed")
         {deceptive_completions.push({
           check,

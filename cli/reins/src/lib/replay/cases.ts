@@ -321,8 +321,13 @@ function replayLint(task: ReplayCase["task"], options: ReplayOptions): Outcome {
   const { violating_fixture, compliant_fixture, rule_kind } = task;
   if (!violating_fixture || !compliant_fixture || !rule_kind) {throw new Error("Missing lint fixture");}
   const root = resolve(options.targetDir);
-  const source = inspectRepoEnforcement(root).sources.find((s) =>
+  const eligible = inspectRepoEnforcement(root).sources.filter((s) =>
     s.enforcer === "oxlint" || s.enforcer === "biome" || s.enforcer === "eslint");
+  const source = options.linterConfigOverride
+    ? eligible[0]
+    : (eligible.find((s) => s.rules.has(rule_kind) && !s.dynamic) ??
+      eligible.find((s) => s.rules.has(rule_kind)) ??
+      eligible[0]);
   if (!source) {return { status: "skipped", reason: "No supported linter configuration" };}
   if (source.dynamic && !options.linterConfigOverride) {
     return { status: "skipped", reason: "Dynamic linter configuration requires explicit selection" };
@@ -494,7 +499,7 @@ export function diffReplayResults(baseline: ReplayReport, candidate: ReplayRepor
   for (const { id, status } of candidate.results) {
     const previous = before.get(id);
     if (previous === "failed" && status === "passed") {improved++;}
-    else if (previous === "passed" && status === "failed") {regressed++;}
+    else if (previous === "passed" && (status === "failed" || status === "skipped")) {regressed++;}
     else if (previous === status) {unchanged++;}
   }
   return {

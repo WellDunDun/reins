@@ -385,6 +385,10 @@ function formatCliError(error: unknown): string {
   return String(error);
 }
 
+if (process.argv[2] === "help" && process.argv.length === 3) {
+  process.argv[2] = "--help";
+}
+
 const program = Command.run(rootCommand, {
   version: VERSION,
   renderErrors: false,

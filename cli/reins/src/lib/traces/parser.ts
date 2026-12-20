@@ -21,6 +21,7 @@ const HOME_DIR = homedir();
 const MAX_LINES_PER_FILE = 2500;
 const MAX_LINE_BYTES = 262_144; // Skip giant embedded screenshot/base64 lines without dropping later lines
 const MAX_ZST_COMPRESSED_BYTES = 20 * 1024 * 1024;
+const MAX_ZST_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 const CHUNK_BYTES = 256 * 1024;
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
@@ -527,7 +528,7 @@ function readBoundedLinesOnce(filePath: string, skills?: Set<string>): Array<str
       const st = statSync(filePath);
       if (st.size <= 0 || st.size > MAX_ZST_COMPRESSED_BYTES) {return [];}
       const raw = readFileSync(filePath);
-      const decompressed = Buffer.from(zstdFn(raw)).toString("utf8");
+      const decompressed = Buffer.from(zstdFn(raw, { maxOutputLength: MAX_ZST_DECOMPRESSED_BYTES })).toString("utf8");
       return readBoundedLinesFromText(decompressed, skills);
     } catch {
       return [];
@@ -885,23 +886,25 @@ function buildTimelineTurns(
 
     const ev = item.ev;
     const cmd = redactText(ev.inputText.replaceAll(/\s+/g, " ").trim(), redactPaths).slice(0, 180);
-    const skills = extractSkillsFromTool(ev.toolName, ev.inputText);
-    if (skills.length > 0) {
-      turns.push({
-        role: "assistant",
-        kind: "skill",
-        text: `Loaded skill ${skills.join(", ")} via ${ev.toolName}(${cmd})`,
-      });
-      continue;
-    }
+    if (ev.status === "succeeded") {
+      const skills = extractSkillsFromTool(ev.toolName, ev.inputText);
+      if (skills.length > 0) {
+        turns.push({
+          role: "assistant",
+          kind: "skill",
+          text: `Loaded skill ${skills.join(", ")} via ${ev.toolName}(${cmd})`,
+        });
+        continue;
+      }
 
-    if (INSTRUCTION_FILE_RE.test(ev.inputText)) {
-      turns.push({
-        role: "assistant",
-        kind: "instruction",
-        text: `Read instruction file via ${ev.toolName}(${cmd})`,
-      });
-      continue;
+      if (INSTRUCTION_FILE_RE.test(ev.inputText)) {
+        turns.push({
+          role: "assistant",
+          kind: "instruction",
+          text: `Read instruction file via ${ev.toolName}(${cmd})`,
+        });
+        continue;
+      }
     }
 
     if (ev.status === "failed") {
@@ -1738,7 +1741,7 @@ const INTERNAL_HARNESS_PATH_RE =
 
 function inferWorkspaceRootFromPath(rawPath: string): string {
   const cleaned = rawPath.trim().replaceAll(/^["']|["']$/g, "");
-  if (!cleaned.startsWith("/") || INTERNAL_HARNESS_PATH_RE.test(cleaned)) {
+  if (!cleaned.startsWith("/")) {
     return "";
   }
   const repoRoots: Array<RegExp> = [
@@ -1752,6 +1755,9 @@ function inferWorkspaceRootFromPath(rawPath: string): string {
   for (const re of repoRoots) {
     const m = cleaned.match(re);
     if (m?.[1]) {return m[1];}
+  }
+  if (INTERNAL_HARNESS_PATH_RE.test(cleaned)) {
+    return "";
   }
   return dirname(cleaned);
 }
@@ -2279,7 +2285,11 @@ function buildOpenCodeEpisode(
           (typeof state.error === "string" && state.error.length > 0) ||
           (exitCode !== null && exitCode !== 0) ||
           looksLikeShellError(toolName, outputText);
-        const status: ToolStatus = isErr ? "failed" : stateStatus === "running" ? "pending" : "succeeded";
+        const status: ToolStatus = isErr
+          ? "failed"
+          : stateStatus === "running" || stateStatus === "pending"
+            ? "pending"
+            : "succeeded";
 
         const ev: ToolEvent = {
           seq: ++seq,
@@ -2329,7 +2339,7 @@ export function parseOpenCodeSession(
     if (!db) {return null;}
     try {
       const ses = db
-        .prepare("SELECT id, directory, model, time_created, time_updated FROM session WHERE id = ?")
+        .prepare("SELECT id, directory, time_created, time_updated FROM session WHERE id = ?")
         .get(sessionId);
       if (!ses) {return null;}
       const msgRows = db
@@ -2365,7 +2375,7 @@ export function parseOpenCodeSession(
       return buildOpenCodeEpisode(
         sessionId,
         typeof ses.directory === "string" ? ses.directory : "",
-        typeof ses.model === "string" ? ses.model : undefined,
+        undefined,
         typeof ses.time_created === "number" ? ses.time_created : 0,
         typeof ses.time_updated === "number" ? ses.time_updated : 0,
         sourceSpec,

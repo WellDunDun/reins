@@ -187,7 +187,15 @@ export class HarnessEngine extends Context.Service<
         return yield* new DirectoryNotFoundError({ path: targetDir });
       }
       if (!options.deep) {
-        return yield* repoCommand("read traces in", collectTracesReport)(options);
+        return yield* Effect.try({
+          try: () => collectTracesReport(options),
+          catch: (error) =>
+            new FileIoError({
+              path: targetDir,
+              operation: "read traces in",
+              detail: error instanceof Error ? error.message : String(error),
+            }),
+        });
       }
       return yield* Effect.tryPromise({
         try: () => collectTracesReportAsync(options),
