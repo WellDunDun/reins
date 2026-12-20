@@ -47,8 +47,8 @@ const EXTRA_SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED_JWT]"],
   [/(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|rediss|amqps?|wss?):\/\/[^\s)"'<>]+/gi, "[REDACTED_URI]"],
   [
-    /\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH_HEADER)[A-Z0-9_]*)\s*([:=])\s*(['"]?)[^\s,'";]{6,}\3/gi,
-    "$1$2[REDACTED_SECRET]",
+    /(?<![A-Za-z0-9_])(["']?)([A-Z0-9_-]*(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY|CREDENTIAL|AUTH[_-]?HEADER|AUTHORIZATION))(?![A-Za-z0-9_])\1\s*([:=])\s*(?:(["'])[^"'\n]{6,}\4|[^\s,'";}\]]{6,})/gi,
+    "$1$2$1$3[REDACTED_SECRET]",
   ],
   [/\b[0-9a-f]{32,}\b/gi, "[REDACTED_HEX]"],
 ];

@@ -831,12 +831,17 @@ function detectRetryLoops(
 function buildTimelineTurns(
   events: Array<ToolEvent>,
   userMessages: Array<UserMessage>,
+  assistantMessages: Array<{ seq: number; text: string }>,
   redactPaths: boolean,
 ): Array<TraceTurnSummary> {
-  type ChronItem = { seq: number; kind: "user"; msg: UserMessage } | { seq: number; kind: "tool"; ev: ToolEvent };
+  type ChronItem =
+    | { seq: number; kind: "user"; msg: UserMessage }
+    | { seq: number; kind: "assistant"; text: string }
+    | { seq: number; kind: "tool"; ev: ToolEvent };
 
   const merged: Array<ChronItem> = [
     ...userMessages.map((msg) => ({ seq: msg.seq, kind: "user" as const, msg })),
+    ...assistantMessages.map((msg) => ({ seq: msg.seq, kind: "assistant" as const, text: msg.text })),
     ...events.map((ev) => ({ seq: ev.seq, kind: "tool" as const, ev })),
   ].sort((a, b) => a.seq - b.seq);
 
@@ -864,6 +869,17 @@ function buildTimelineTurns(
           text: redactText(cleaned, redactPaths).slice(0, 260),
         });
       }
+      continue;
+    }
+
+    if (item.kind === "assistant") {
+      const cleaned = item.text.replaceAll(/\s+/g, " ").trim();
+      if (!cleaned || isHarnessNoise(cleaned)) {continue;}
+      turns.push({
+        role: "assistant",
+        kind: "message",
+        text: redactText(cleaned, redactPaths).slice(0, 260),
+      });
       continue;
     }
 
@@ -1413,7 +1429,7 @@ export function parseClaudeSession(filePath: string, redactPaths = true, config:
       }),
     ),
   ].slice(0, 10);
-  const timelineTurns = buildTimelineTurns(events, userMessages, redactPaths);
+  const timelineTurns = buildTimelineTurns(events, userMessages, messages, redactPaths);
 
   return {
     session_id: sessionId,
@@ -1599,7 +1615,7 @@ export function parseCodexSession(filePath: string, redactPaths = true, config: 
       }),
     ),
   ].slice(0, 10);
-  const timelineTurns = buildTimelineTurns(events, userMessages, redactPaths);
+  const timelineTurns = buildTimelineTurns(events, userMessages, messages, redactPaths);
 
   return {
     session_id: sessionId,
@@ -1690,7 +1706,7 @@ function finalizeEpisode(input: EpisodeBuildInput): TraceEpisode | null {
       }),
     ),
   ].slice(0, 10);
-  const timelineTurns = buildTimelineTurns(events, userMessages, redactPaths);
+  const timelineTurns = buildTimelineTurns(events, userMessages, messages, redactPaths);
 
   return {
     session_id: sessionId,

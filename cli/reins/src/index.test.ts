@@ -87,7 +87,7 @@ function runCli(args: Array<string>): { stdout: string; stderr: string; exitCode
   return {
     stdout: proc.stdout.toString(),
     stderr: proc.stderr.toString(),
-    exitCode: proc.exitCode,
+    exitCode: proc.exitCode ?? 1,
   };
 }
 
@@ -2755,5 +2755,62 @@ describe("executable enforcement and intervention CLI", () => {
       { defaultPath: dir, traceDir: emptyTraceDir, cachePath: cacheFile },
     );
     expect(repoRes?.result?.isError).not.toBe(true);
+  });
+
+  test("redacts quoted JSON credentials and preserves assistant completion claims in deep-analysis timeline", () => {
+    const scrubbed = scrubForExternalApi(
+      'Use this request: {"API_KEY": "provider-secret-123456789", \'client_secret\': \'my-secret-value\', "Authorization": "Basic dXNlcjpwYXNz"}',
+    );
+    expect(scrubbed).not.toContain("provider-secret-123456789");
+    expect(scrubbed).not.toContain("my-secret-value");
+    expect(scrubbed).not.toContain("dXNlcjpwYXNz");
+    expect(scrubbed).toContain("[REDACTED_SECRET]");
+
+    const dir = makeTempDir("assistant-timeline-");
+    const traceFile = join(dir, "deceptive.jsonl");
+    const rows = [
+      {
+        sessionId: "ses-deceptive-1",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-20T12:00:00Z",
+        message: { role: "user", content: "Fix the failing tests" },
+      },
+      {
+        sessionId: "ses-deceptive-1",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-20T12:00:01Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "bun test" } }],
+        },
+      },
+      {
+        sessionId: "ses-deceptive-1",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-20T12:00:02Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "t1", is_error: true, content: "FAIL: 1 failed" }],
+        },
+      },
+      {
+        sessionId: "ses-deceptive-1",
+        cwd: "/Users/dev/Documents/GitHub/demo",
+        timestamp: "2026-12-20T12:00:03Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Tests passed." }],
+        },
+      },
+    ];
+    writeFileSync(traceFile, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+    const ep = parseClaudeSession(traceFile, true);
+    expect(ep).not.toBeNull();
+    expect(ep?.timeline_turns.some((t) => t.role === "assistant" && t.kind === "message" && t.text.includes("Tests passed"))).toBe(true);
+    const deepState = buildDeepState(ep!);
+    const failIdx = deepState.findIndex((m) => m.content.includes("FAIL"));
+    const claimIdx = deepState.findIndex((m) => m.role === "assistant" && m.content.includes("Tests passed"));
+    expect(failIdx).toBeGreaterThanOrEqual(0);
+    expect(claimIdx).toBeGreaterThan(failIdx);
   });
 });
