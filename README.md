@@ -120,9 +120,15 @@ npx reins-cli@latest interventions --action measure --id "$ID"
 # Suppress an intentional exception without deleting trace history
 npx reins-cli@latest interventions --action suppress --kind unused-skill --target demo --reason "Seasonal"
 
-# Extract scrubbed regression cases and differentially compare baseline vs. candidate configs
+# Extract scrubbed regression cases, compare linter configs offline, or run Harbor A/B sandboxes
 npx reins-cli@latest replay extract .
 npx reins-cli@latest replay run . --baseline-config old.json --candidate-config oxlint.config.ts
+npx reins-cli@latest replay export-harbor .
+npx reins-cli@latest replay ab . --baseline AGENTS.md --candidate .reins/AGENTS.candidate.md --target AGENTS.md --agent claude-code
+
+# Preview & apply proof-gated autofixes (proves lint rules before deleting prose, records interventions, optional --pr)
+npx reins-cli@latest fix .
+npx reins-cli@latest fix . --apply
 ```
 
 > Local ledgers, suppressions, and replay snapshots live under `.reins/` (keep private artifacts out of version control). Replay never executes arbitrary commands copied from traces; any regression rejects promotion.

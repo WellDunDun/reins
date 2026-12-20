@@ -1,9 +1,12 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { Context, Effect, Layer, Schedule, Schema } from "effect";
+import { runFix } from "./commands/fix";
 import { runInterventions } from "./commands/interventions";
 import { runProof } from "./commands/prove";
 import { runReplay } from "./commands/replay";
+import { exportHarborTasks, runHarborAb } from "./replay/harbor";
+import type { HarborAbOptions, HarborExportOptions } from "./replay/harbor";
 import { buildDoctorReport } from './commands/doctor';
 import { scaffoldRepo } from './commands/init';
 import type { InitOptions, InitResult } from './commands/init';
@@ -149,8 +152,15 @@ function repoCommand<T extends { path: string }, R>(name: string, run: (options:
 
 const commands = {
   prove: repoCommand("prove", runProof),
+  fix: repoCommand("fix", runFix),
   interventions: repoCommand("manage interventions in", runInterventions),
   replay: repoCommand("replay", runReplay),
+  harborExport: repoCommand("export Harbor tasks for", (opts: Omit<HarborExportOptions, "targetDir"> & { path: string }) =>
+    exportHarborTasks({ ...opts, targetDir: opts.path }),
+  ),
+  harborAb: repoCommand("run Harbor A/B replay in", (opts: Omit<HarborAbOptions, "targetDir"> & { path: string }) =>
+    runHarborAb({ ...opts, targetDir: opts.path }),
+  ),
   doctor: repoCommand("check", buildDoctorReport),
 };
 

@@ -3044,4 +3044,61 @@ describe("executable enforcement and intervention CLI", () => {
     const instrPruning = analyzeOfflinePruning(instrOnlyEpisodes, discoverInstalledRepoSkills(repoDir));
     expect(instrPruning.unused_skills.find((u) => u.skill === "stripe-billing")?.reason).toBe("no_relevant_tasks");
   });
+
+  test("v0.6.0: reins fix CLI, replay export-harbor, and replay ab dry-run end-to-end", () => {
+    const { path, flags } = enforcementFixture();
+    writeFileSync(join(path, "AGENTS.md"), "# Demo\n- Never use var\n- Keep this rule.\n", "utf8");
+    writeFileSync(join(path, "package.json"), JSON.stringify({ scripts: { test: "bun test" } }));
+
+    // 1. reins fix dry-run leaves files untouched
+    const dryRes = runCli(["fix", path]);
+    expect(dryRes.exitCode).toBe(0);
+    expect(JSON.parse(dryRes.stdout)).toMatchObject({
+      command: "fix",
+      dry_run: true,
+      planned_fixes: expect.arrayContaining([expect.objectContaining({ kind: "prose-to-lint" })]),
+    });
+    expect(readFileSync(join(path, "AGENTS.md"), "utf8")).toContain("Never use var");
+
+    // 2. reins fix --apply proves no-var with real Oxlint, deletes prose, symlinks CLAUDE.md, scaffolds hook & logs interventions
+    const applyRes = runCli(["fix", path, "--apply"]);
+    expect(applyRes.exitCode).toBe(0);
+    const applyJson = JSON.parse(applyRes.stdout);
+    expect(applyJson).toMatchObject({
+      dry_run: false,
+      applied_fixes: expect.arrayContaining([
+        expect.objectContaining({ kind: "prose-to-lint", proof: expect.objectContaining({ proven: true }) }),
+      ]),
+    });
+    expect(readFileSync(join(path, "AGENTS.md"), "utf8")).not.toContain("Never use var");
+    expect(lstatSync(join(path, "CLAUDE.md")).isSymbolicLink()).toBe(true);
+    expect(applyJson.interventions_recorded).toBeGreaterThanOrEqual(1);
+
+    // 3. reins replay export-harbor exports valid Harbor schema 1.4 tasks
+    const harborOut = join(path, ".reins", "harbor-cli-test");
+    const exportRes = runCli(["replay", "export-harbor", path, ...flags, "--out", harborOut, "--no-snapshot"]);
+    expect(exportRes.exitCode).toBe(0);
+    const exportJson = JSON.parse(exportRes.stdout);
+    expect(exportJson.action).toBe("export-harbor");
+    expect(exportJson.tasks_exported).toBeGreaterThanOrEqual(1);
+    expect(readFileSync(join(exportJson.tasks[0].path, "task.toml"), "utf8")).toContain('schema_version = "1.4"');
+
+    // 4. reins replay ab dry-run prepares baseline & candidate Harbor overlays without executing
+    writeFileSync(join(path, ".reins", "cand-agents.md"), "# Demo\n- Keep this rule.\n- Extra tip.\n");
+    const abRes = runCli([
+      "replay", "ab", path,
+      "--tasks", harborOut,
+      "--baseline", "AGENTS.md",
+      "--candidate", ".reins/cand-agents.md",
+      "--target", "AGENTS.md",
+      "--agent", "oracle",
+    ]);
+    expect(abRes.exitCode).toBe(0);
+    const abJson = JSON.parse(abRes.stdout);
+    expect(abJson.action).toBe("ab-harbor");
+    expect(abJson.dry_run).toBe(true);
+    expect(abJson.executed).toBe(false);
+    expect(abJson.baseline_command).toContain("--dry-run");
+    expect(abJson.candidate_command).toContain("--dry-run");
+  }, 30_000);
 });

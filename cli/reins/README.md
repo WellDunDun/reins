@@ -12,11 +12,13 @@ Built with **Effect 4** and `@effect/platform-node` for fast native execution on
 npx reins-cli@latest doctor .                         # Lean AGENTS.md + prose-to-lint + hooks + 6-harness trace signals
 npx reins-cli@latest doctor . --no-traces             # Deterministic static CI check
 npx reins-cli@latest traces .                         # Mine Claude Code, Codex, Cursor, OpenCode, Antigravity & Pi traces
-npx reins-cli@latest report . --open                  # Generate a single-file offline HTML visual dashboard
+npx reins-cli@latest fix . [--apply] [--pr]           # Proof-gated autofixer (dry-run by default; records interventions)
 npx reins-cli@latest prove . [--rule no-explicit-any] [--trust-config] # Executably prove active linter/hook rules
 npx reins-cli@latest interventions --action propose --path .  # Track versioned fixes, proof, adherence & rollback
 npx reins-cli@latest replay extract .                 # Extract scrubbed offline regression cases across 6 harnesses
 npx reins-cli@latest replay run . --baseline-config old.json --candidate-config new.json
+npx reins-cli@latest replay export-harbor .           # Export scrubbed Harbor 0.30+ (schema 1.4) sandbox tasks
+npx reins-cli@latest replay ab . --baseline AGENTS.md --candidate candidate.md --target AGENTS.md --agent codex
 npx reins-cli@latest recall "Cannot find module"      # Sub-50ms local BM25 recall (21-day half-life)
 npx reins-cli@latest report . --open                  # Project-specific offline HTML dashboard (~/.reins/reports/<project>.html)
 npx reins-cli@latest report --all --open              # Machine-wide general HTML dashboard (~/.reins/reports/all.html)

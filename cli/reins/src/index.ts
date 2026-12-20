@@ -12,7 +12,7 @@ import { renderTracesMarkdown } from "./lib/traces/analyzer";
 import { HARNESS_NAMES } from "./lib/types";
 import type { HarnessName } from "./lib/types";
 
-const VERSION = "0.5.0";
+const VERSION = "0.6.0";
 
 const harnessFlag = Flag.Literals("harness", ["auto", ...HARNESS_NAMES] as const).pipe(
   Flag.withDefault("auto" as "auto" | HarnessName),
@@ -385,9 +385,40 @@ const interventionsCommand = Command.make("interventions", {
   }),
 ).pipe(Command.withDescription("Manage versioned interventions and reversible suppressions"));
 
+const fixCommand = Command.make(
+  "fix",
+  {
+    path: repoPath,
+    apply: Flag.Boolean("apply").pipe(Flag.withDefault(false), Flag.withDescription("Apply planned deterministic fixes (dry-run by default)")),
+    force: Flag.Boolean("force").pipe(Flag.withDefault(false), Flag.withDescription("Allow replacing a diverging CLAUDE.md with a symlink to AGENTS.md")),
+    trustConfig: trustConfigFlag,
+    createPr: Flag.Boolean("pr").pipe(Flag.withDefault(false), Flag.withDescription("Create a branch, commit applied fixes, push, and open a PR (requires --apply)")),
+    branchName: optionalText("branch"),
+    noInterventions: Flag.Boolean("no-interventions").pipe(Flag.withDefault(false), Flag.withDescription("Skip recording applied fixes in .reins/interventions.json")),
+    traces: Flag.Boolean("traces").pipe(Flag.withDefault(false), Flag.withDescription("Also surface manual trigger_gap / model_retired skill suggestions from local traces")),
+    traceDir: optionalText("dir"),
+    cachePath: optionalText("cache"),
+    ledgerPath: optionalText("ledger"),
+    suppressionsPath: optionalText("suppressions"),
+  },
+  ({ noInterventions, ...options }) =>
+    Effect.gen(function* () {
+      const engine = yield* HarnessEngine;
+      const result = yield* engine.fix({
+        ...options,
+        recordInterventions: !noInterventions,
+      });
+      console.log(JSON.stringify(result, null, 2));
+    }),
+).pipe(
+  Command.withDescription(
+    "fix [path] — Proof-gated autofixer for CLAUDE.md parity, hooks, and verified prose-to-lint graduation (dry-run by default)",
+  ),
+);
+
 const replayFlags = { ...evidenceFlags, path: repoPath, casesDir: optionalText("cases-dir") };
 const replayCommand = Command.make("replay").pipe(
-  Command.withDescription("Extract and replay scrubbed offline regression cases"),
+  Command.withDescription("Extract and replay scrubbed offline regression cases or run live Harbor A/B sandboxes"),
   Command.withSubcommands([
     Command.make("extract", replayFlags, (options) => Effect.gen(function* () {
       const engine = yield* HarnessEngine;
@@ -401,6 +432,42 @@ const replayCommand = Command.make("replay").pipe(
       const result = yield* engine.replay({ ...options, action: "run" });
       console.log(JSON.stringify(result, null, 2));
     })).pipe(Command.withDescription("Run the suite or compare two trusted linter configs")),
+    Command.make("export-harbor", {
+      path: repoPath,
+      casesDir: optionalText("cases-dir"),
+      outDir: optionalText("out"),
+      noSnapshot: Flag.Boolean("no-snapshot").pipe(Flag.withDefault(false), Flag.withDescription("Export lightweight fixture-only tasks without repo tarball snapshot")),
+      maxCases: Flag.Int("max-cases").pipe(Flag.withDefault(25), Flag.withDescription("Maximum Harbor tasks to export (default: 25)")),
+      harness: harnessFlag,
+      traceDir: optionalText("dir"),
+      cachePath: optionalText("cache"),
+      limit: limitFlag(200, "Maximum trace files per harness when extracting on demand"),
+    }, ({ noSnapshot, ...options }) => Effect.gen(function* () {
+      const engine = yield* HarnessEngine;
+      const result = yield* engine.harborExport({
+        ...options,
+        includeSnapshot: !noSnapshot,
+      });
+      console.log(JSON.stringify(result, null, 2));
+    })).pipe(Command.withDescription("Export scrubbed Harbor 0.30+ (schema 1.4) sandbox tasks from extracted replay cases")),
+    Command.make("ab", {
+      path: repoPath,
+      tasksDir: optionalText("tasks"),
+      baselinePath: Flag.String("baseline").pipe(Flag.withDescription("Baseline harness file or directory inside the repository")),
+      candidatePath: Flag.String("candidate").pipe(Flag.withDescription("Candidate harness file or directory inside the repository")),
+      targetRelPath: optionalText("target"),
+      agent: Flag.String("agent").pipe(Flag.withDefault("codex"), Flag.withDescription("Harbor agent adapter (e.g. claude-code, codex, opencode, oracle)")),
+      model: optionalText("model"),
+      env: Flag.String("env").pipe(Flag.withDefault("docker"), Flag.withDescription("Harbor sandbox environment (default: docker)")),
+      trials: Flag.Int("trials").pipe(Flag.withDefault(1), Flag.withDescription("Trials per task for each side (default: 1)")),
+      concurrency: Flag.Int("concurrency").pipe(Flag.withDefault(1), Flag.withDescription("Concurrent Harbor trials (default: 1)")),
+      jobsDir: optionalText("jobs-dir"),
+      execute: Flag.Boolean("execute").pipe(Flag.withDefault(false), Flag.withDescription("Opt-in: actually run Harbor jobs (dry-run by default)")),
+    }, (options) => Effect.gen(function* () {
+      const engine = yield* HarnessEngine;
+      const result = yield* engine.harborAb(options);
+      console.log(JSON.stringify(result, null, 2));
+    })).pipe(Command.withDescription("Run paired Harbor A/B trials comparing baseline vs candidate harness overlays (dry-run by default)")),
   ]),
 );
 
@@ -427,12 +494,13 @@ const mcpCommand = Command.make(
 
 const rootCommand = Command.make("reins").pipe(
   Command.withDescription(
-    `reins v${VERSION} — Evidence-Driven Harness Engineering CLI (doctor [path], traces [path], report [path], recall <query>, prove [path], interventions, replay, mcp, init [path])`,
+    `reins v${VERSION} — Evidence-Driven Harness Engineering CLI (doctor [path], traces [path], report [path], fix [path], recall <query>, prove [path], interventions, replay, mcp, init [path])`,
   ),
   Command.withSubcommands([
     doctorCommand,
     tracesCommand,
     reportCommand,
+    fixCommand,
     recallCommand,
     proveCommand,
     interventionsCommand,
