@@ -12,7 +12,7 @@ import { renderTracesMarkdown } from "./lib/traces/analyzer";
 import { HARNESS_NAMES } from "./lib/types";
 import type { HarnessName } from "./lib/types";
 
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 
 const harnessFlag = Flag.Literals("harness", ["auto", ...HARNESS_NAMES] as const).pipe(
   Flag.withDefault("auto" as "auto" | HarnessName),
@@ -283,13 +283,35 @@ const trustConfigFlag = Flag.Boolean("trust-config").pipe(
   Flag.withDefault(false),
   Flag.withDescription("Opt-in: execute dynamic JS/TS linter configs in a trusted repository"),
 );
-const evidenceFlags = {
-  all: Flag.Boolean("all").pipe(Flag.withDefault(false), Flag.withDescription("Include traces from all projects")),
+const repoEvidenceFlags = {
   harness: harnessFlag,
   traceDir: optionalText("dir"),
   cachePath: optionalText("cache"),
   limit: limitFlag(200, "Maximum trace files per harness"),
 };
+
+const evidenceFlags = {
+  ...repoEvidenceFlags,
+  all: Flag.Boolean("all").pipe(Flag.withDefault(false), Flag.withDescription("Include traces from all projects")),
+};
+
+const proposeCommand = Command.make("propose", {
+  path: repoPath,
+  ...repoEvidenceFlags,
+  target: Flag.Literals("target", ["skill", "agents_md", "lint_config"] as const).pipe(Flag.withDefault("agents_md" as const)),
+  file: optionalText("file").pipe(Flag.withDescription("Relative file inside the repository (default for agents_md: AGENTS.md)")),
+  candidates: Flag.Int("candidates").pipe(Flag.withDefault(1), Flag.withDescription("Number of drafts (1 to 3)")),
+  agent: Flag.Literals("agent", ["claude", "codex", "opencode", "pi"] as const).pipe(Flag.optional, Flag.map(Option.getOrUndefined)),
+  model: optionalText("model"),
+  effort: Flag.Literals("effort", ["low", "medium", "high"] as const).pipe(Flag.optional, Flag.map(Option.getOrUndefined)),
+  seed: optionalText("seed"),
+  execute: Flag.Boolean("execute").pipe(Flag.withDefault(false), Flag.withDescription("Request drafts from a local agent (requires --confirm-send)")),
+  confirmSend: Flag.Boolean("confirm-send").pipe(Flag.withDefault(false), Flag.withDescription("Allow sending scrubbed prompts with --execute")),
+}, (options) => Effect.gen(function* () {
+  const engine = yield* HarnessEngine;
+  const result = yield* engine.propose(options);
+  console.log(JSON.stringify(result, null, 2));
+})).pipe(Command.withDescription("propose [path] — Preview scrubbed prompts for reflective drafts with sealed holdouts"));
 
 const proveCommand = Command.make(
   "prove",
@@ -494,7 +516,7 @@ const mcpCommand = Command.make(
 
 const rootCommand = Command.make("reins").pipe(
   Command.withDescription(
-    `reins v${VERSION} — Evidence-Driven Harness Engineering CLI (doctor [path], traces [path], report [path], fix [path], recall <query>, prove [path], interventions, replay, mcp, init [path])`,
+    `reins v${VERSION} — Evidence-Driven Harness Engineering CLI (doctor [path], traces [path], report [path], fix [path], recall <query>, prove [path], propose [path], interventions, replay, mcp, init [path])`,
   ),
   Command.withSubcommands([
     doctorCommand,
@@ -503,6 +525,7 @@ const rootCommand = Command.make("reins").pipe(
     fixCommand,
     recallCommand,
     proveCommand,
+    proposeCommand,
     interventionsCommand,
     replayCommand,
     mcpCommand,

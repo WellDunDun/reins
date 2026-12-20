@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { runProof } from "../commands/prove";
-import type { InterventionRecord } from "../interventions/store";
+import type { InterventionMeasurement, InterventionRecord } from "../interventions/store";
 import { redactText } from "../traces/parser";
 import { HARNESS_NAMES } from "../types";
 import type { DoctorReport, HarnessName, RankedCorrection, TracesReport, UnusedSkillSignal } from "../types";
@@ -452,6 +452,27 @@ function review(traces: ReportTraces): string {
   ].join("");
 }
 
+const significanceLabels = {
+  insufficient_baseline: ["no baseline", "gray"],
+  underpowered: ["underpowered", "gray"],
+  significant_improvement: ["sig. improvement", "green"],
+  significant_regression: ["sig. regression", "red"],
+  not_significant: ["not sig.", "gray"],
+} as const;
+
+function measurementSummary(latest: InterventionMeasurement): string {
+  const parts: Array<string> = [];
+  if (latest.p_value !== undefined) {
+    parts.push(escapeHtml(latest.p_value < 0.001 ? "p<0.001" : "p=" + latest.p_value.toFixed(3)));
+  }
+  if (latest.statistical_verdict) {
+    const [label, tone] = significanceLabels[latest.statistical_verdict];
+    parts.push(badge(label, tone));
+  }
+  if (latest.confounded) {parts.push(badge("confounded", "amber"));}
+  return parts.length ? `<small>${parts.join(" ")}</small>` : "";
+}
+
 function ledger(records: VisualReportInput["interventions"], failed?: boolean): string {
   if (failed) {return empty("Intervention ledger unavailable. Check its format and permissions.");}
   if (!records) {return empty("Select a repository to view its intervention ledger.");}
@@ -465,7 +486,7 @@ function ledger(records: VisualReportInput["interventions"], failed?: boolean): 
         <td>${row.baseline ? escapeHtml(percent(row.baseline.violation_rate)) : "—"}</td>
         <td>${latest ? escapeHtml(percent(latest.violation_rate)) : "—"}</td>
         <td>${latest ? escapeHtml(delta(latest.delta_rate)) : "—"}</td>
-        <td>${latest ? badge(latest.verdict, tone) : `<span class="muted">Awaiting measurement</span>`}</td></tr>`;
+        <td>${latest ? badge(latest.verdict, tone) + measurementSummary(latest) : `<span class="muted">Awaiting measurement</span>`}</td></tr>`;
     }), "No interventions recorded.");
 }
 
@@ -907,7 +928,7 @@ export function renderVisualReportHtml(data: VisualReportInput): string {
 <style>${styles}</style></head><body><main>
 <header class="topbar"><div class="brand"><svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true">
 <path d="M10 23V9h8.5a4.75 4.75 0 0 1 0 9.5H15l7 4.5M10 13.75h8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-Reins <small>v0.6.0</small></div><button id="theme" class="ghost" type="button"><svg class="theme-icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg><span id="theme-label" class="theme-text">Theme</span></button></header>
+Reins <small>v0.7.0</small></div><button id="theme" class="ghost" type="button"><svg class="theme-icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg><span id="theme-label" class="theme-text">Theme</span></button></header>
 <div class="hero"><div class="enter"><div class="eyebrow">Harness health ${badge(data.scope, "gray")}</div><h1>${escapeHtml(project)}</h1></div>
 <p class="generated enter">Generated <time datetime="${escapeAttr(data.generatedAt)}">${escapeHtml(displayTime(data.generatedAt))}</time></p></div>
 ${verdict(data)}

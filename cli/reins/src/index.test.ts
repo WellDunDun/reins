@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
+import { rejects } from "node:assert/strict";
 import {
   existsSync,
   readdirSync,
@@ -14,6 +15,10 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import zlib from "node:zlib";
+import { runPropose } from "./lib/commands/propose";
+import { sourceHash, splitCalibrationAndHoldout } from "./lib/propose/propose";
+import { saveReplayCases } from "./lib/replay/cases";
+import type { ReplayCase } from "./lib/replay/cases";
 import { handleMcpRequest } from "./lib/commands/mcp";
 import { collectTracesReportAsync } from "./lib/commands/traces";
 import {
@@ -1048,7 +1053,7 @@ describe("reins CLI basics & docs contract", () => {
     expect(skill).toContain("reins traces .");
     expect(skill).toContain("reins recall");
     for (const doc of [readme, agents, skill, readFileSync(join(REPO_ROOT, "cli/reins/README.md"), "utf8")]) {
-      for (const term of ["prove", "interventions", "replay extract", "replay run", "reins_prove", "--full-preview"]) {
+      for (const term of ["prove", "reins propose", "--confirm-send", "interventions", "replay extract", "replay run", "reins_prove", "--full-preview"]) {
         expect(doc).toContain(term);
       }
     }
@@ -2659,6 +2664,80 @@ function enforcementFixture() {
   }
   return { path, dir, cache, config, flags: ["--dir", dir, "--cache", cache] };
 }
+
+describe("v0.7.0 reflective drafting and attribution", () => {
+  test("previews sealed, scrubbed prompts offline and measures an active intervention via CLI", () => {
+    const { path, dir, flags } = enforcementFixture();
+    const source = "Run checks before merging. Contact private@example.com with sk-123456789012345678901.";
+    writeFileSync(join(path, "AGENTS.md"), source);
+    const cases: Array<ReplayCase> = ["ENOENT", "EACCES", "ETIMEDOUT"].map((failure_signature, index) => ({
+      id: "case_ab" + index, schema_version: "1.0", kind: "recovery-regression", project: "fixture",
+      source_harnesses: ["claude-code"], created_at: "2025-01-01", title: "Recover from " + failure_signature,
+      failure_signature, support_sessions: 2, task: {}, safe_offline_only: true,
+    }));
+    const casesDir = join(path, ".reins", "cases");
+    saveReplayCases(cases, casesDir);
+    const { holdout, holdout_hash } = splitCalibrationAndHoldout(cases, "fixture");
+    const marker = join(dir, "unexpected-send");
+    const preload = join(dir, "offline.js");
+    writeFileSync(preload, `import { writeFileSync } from "node:fs";
+      globalThis.fetch = () => { writeFileSync(${JSON.stringify(marker)}, "fetch"); throw Error("offline"); };`);
+    writeFileSync(join(dir, "codex"), '#!/bin/sh\necho agent > "$MARKER"\nexit 1\n', { mode: 0o700 });
+    for (const consent of [[], ["--execute"], ["--confirm-send"]]) {
+      const proc = Bun.spawnSync([process.execPath, "--preload", preload, CLI_PATH, "propose", path, ...flags,
+        "--candidates", "2", "--seed", "fixture", "--agent", "codex", "--model", "fixture", "--effort", "low", ...consent],
+      { env: { ...process.env, PATH: dir, MARKER: marker }, stdout: "pipe", stderr: "pipe" });
+      expect(proc.exitCode).toBe(0);
+      const result = JSON.parse(proc.stdout.toString());
+      expect(result).toMatchObject({
+        command: "propose", schema_version: "1.0", target: "agents_md", file: "AGENTS.md", dry_run: true,
+        expected_source_hash: sourceHash(source), holdout_sealed: true, holdout_count: 1, calibration_count: 2, holdout_hash, candidates: [],
+      });
+      expect(result.previews).toHaveLength(2);
+      const previews = JSON.stringify(result.previews);
+      expect(previews).toContain("[REDACTED_EMAIL]");
+      expect(previews).not.toMatch(/private@example|sk-1234/);
+      expect(previews).not.toContain(holdout[0].id);
+      expect(previews).not.toContain(holdout[0].failure_signature);
+      expect(existsSync(marker)).toBe(false);
+    }
+    expect(readFileSync(join(path, "AGENTS.md"), "utf8")).toBe(source);
+    saveReplayCases([], casesDir);
+    const extracted = runCli(["propose", path, ...flags, "--target", "lint_config", "--file", ".oxlintrc.json", "--limit", "2"]);
+    expect(extracted.exitCode).toBe(0);
+    expect(JSON.parse(extracted.stdout)).toMatchObject({ dry_run: true, calibration_count: 1, holdout_count: 0, target: "lint_config" });
+    expect(extracted.stdout).toContain("Enforce no-var");
+
+    const act = (action: string, ...args: Array<string>) =>
+      runCli(["interventions", "--path", path, "--action", action, ...flags, ...args]);
+    const id = Schema.decodeUnknownSync(Schema.String)(JSON.parse(act("propose").stdout).intervention.id);
+    expect(act("activate", "--id", id, "--ref", "lint").exitCode).toBe(0);
+    const measured = JSON.parse(act("measure", "--id", id).stdout);
+    expect(measured).toMatchObject({
+      statistics: { statistical_verdict: "underpowered", test_used: "fisher_exact", p_value: 1 },
+      confounding: { confounded: false, clean_session_ids: [], confounded_by: [] },
+      outcome: { verdict: "insufficient_evidence", clean_sessions: 0, confounded: false },
+    });
+    expect(measured).not.toHaveProperty("clean_window_statistics");
+  }, 30_000);
+
+  test("rejects traversal, symlinks, missing files and invalid draft counts before sending", async () => {
+    const path = makeTempDir();
+    const options = { path, cases: [] };
+    mkdirSync(join(path, "skills"));
+    writeFileSync(join(path, "skills", "SKILL.md"), "Use the runner");
+    symlinkSync("skills", join(path, "link"));
+    symlinkSync("skills/SKILL.md", join(path, "AGENTS.md"));
+    for (const file of ["../other", "skills/../skills/SKILL.md", "AGENTS.md", "link/SKILL.md", join(path, "skills/SKILL.md")]) {
+      await rejects(runPropose({ ...options, file }), /inside the repository/);
+    }
+    await rejects(runPropose({ ...options, target: "skill" }), /Missing --file/);
+    await rejects(runPropose({ ...options, target: "lint_config" }), /Missing --file/);
+    const skill = { ...options, target: "skill" as const, file: "skills/SKILL.md" };
+    await rejects(runPropose({ ...skill, candidates: 4 }), /1 to 3/);
+    expect((await runPropose(skill)).previews).toHaveLength(1);
+  });
+});
 
 describe("executable enforcement and intervention CLI", () => {
   test("proves a real rule via CLI and MCP, records activation and closes a measured intervention", () => {

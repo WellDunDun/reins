@@ -3,6 +3,8 @@ import { dirname, resolve } from "node:path";
 import { Context, Effect, Layer, Schedule, Schema } from "effect";
 import { runFix } from "./commands/fix";
 import { runInterventions } from "./commands/interventions";
+import { runPropose } from "./commands/propose";
+import type { ProposeOptions } from "./commands/propose";
 import { runProof } from "./commands/prove";
 import { runReplay } from "./commands/replay";
 import { exportHarborTasks, runHarborAb } from "./replay/harbor";
@@ -151,6 +153,16 @@ function repoCommand<T extends { path: string }, R>(name: string, run: (options:
 }
 
 const commands = {
+  propose: (options: ProposeOptions) => Effect.tryPromise({
+    try: async () => {
+      const path = resolve(options.path);
+      if (!existsSync(path)) {throw new DirectoryNotFoundError({ path });}
+      return runPropose(options);
+    },
+    catch: (error) => error instanceof DirectoryNotFoundError ? error : new FileIoError({
+      path: options.path, operation: "draft proposals for", detail: error instanceof Error ? error.message : String(error),
+    }),
+  }),
   prove: repoCommand("prove", runProof),
   fix: repoCommand("fix", runFix),
   interventions: repoCommand("manage interventions in", runInterventions),

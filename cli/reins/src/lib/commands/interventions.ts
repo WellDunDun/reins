@@ -133,15 +133,10 @@ export function runInterventions(options: InterventionOptions) {
       const active = record.history.find((entry) => entry.status === "active");
       if (!active || record.status !== "active") {throw new Error("Measurement requires an active intervention");}
       const { matched } = loadMatchedTraces({ ...options, perHarness: true });
-      const scoped = matched.filter((ep) => !record.harnesses.length || record.harnesses.includes(ep.harness));
       const nowMs = Date.now();
-      const query = { signature: record.signature, findingKind: record.finding_kind };
-      const start = Date.parse(active.timestamp);
-      const before = record.baseline ?? measureSignatureAdherence(scoped, { ...query, untilMs: start });
-      const after = measureSignatureAdherence(scoped, { ...query, sinceMs: start, untilMs: nowMs + 1 });
-      const outcome = measureInterventionOutcome(record, scoped, { nowMs });
+      const measurement = measureInterventionOutcome(record, matched, { nowMs, allInterventions: records, details: true });
       const retirement_candidates = detectRetirementCandidates(records, matched, nowMs).map((r) => r.id);
-      return { ...save(recordInterventionMeasurement(record, outcome)), before, after, outcome, retirement_candidates };
+      return { ...save(recordInterventionMeasurement(record, measurement.outcome)), ...measurement, retirement_candidates };
     }
   }
 }

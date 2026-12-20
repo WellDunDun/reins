@@ -24,6 +24,16 @@ const measurement = Schema.Struct({
   ...baselineFields,
   delta_rate: Schema.Finite.check(Schema.isBetween({ minimum: -1, maximum: 1 })),
   verdict: Schema.Literals(["helped", "regressed", "neutral", "insufficient_evidence"]),
+  p_value: Schema.optionalKey(Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
+  test_used: Schema.optionalKey(Schema.Literals(["fisher_exact", "two_proportion_z"])),
+  statistically_significant: Schema.optionalKey(Schema.Boolean),
+  statistical_verdict: Schema.optionalKey(Schema.Literals([
+    "insufficient_baseline", "underpowered", "significant_improvement", "significant_regression", "not_significant",
+  ])),
+  underpowered: Schema.optionalKey(Schema.Boolean),
+  confounded: Schema.optionalKey(Schema.Boolean),
+  confounded_by: Schema.optionalKey(Schema.mutable(Schema.Array(text))),
+  clean_sessions: Schema.optionalKey(count),
 });
 const proof = Schema.Struct({
   proven: Schema.Boolean,

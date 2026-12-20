@@ -26,6 +26,14 @@ npx reins-cli@latest mcp --path .                     # 6-tool MCP stdio server 
 npx reins-cli@latest init .                           # Minimal AGENTS.md (<40 lines) + CLAUDE.md symlink
 ```
 
+## Draft and measure changes
+
+`reins propose . --candidates 2` previews scrubbed prompts for `AGENTS.md` offline. Use a repo-relative `--file` with `--target skill` or `--target lint_config`. Recurva keeps holdouts sealed and prompts only with calibration examples from saved replay cases or matching traces.
+
+Both `--execute --confirm-send` are required for drafting through a local Claude, Codex, OpenCode or Pi CLI. Reins needs no API key, but the CLI may contact its provider. Review preservation guard failures before considering a draft. The command never applies changes. Evaluate current, candidate and no-instruction outcomes separately with the three-arm gate before promotion.
+
+`reins interventions --action measure --id "$ID"` reports significance, power and overlapping interventions alongside the observed rate change. When only some sessions are confounded, compare `clean_window_statistics` before attributing the change. `reins report` shows the p-value, statistical verdict and confounding badge in the ledger.
+
 ## Opt-in Semantic Audit (`--deep`)
 
 ```bash
