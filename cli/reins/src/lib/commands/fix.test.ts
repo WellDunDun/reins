@@ -266,6 +266,31 @@ test("preserves the first proven edit when a subsequent rule fails its proof", (
   expect(read(path, lint)).not.toContain('"no-var": "error"');
 });
 
+test("preserves prose when a rule has scoped overrides or lives in a nested AGENTS.md", () => {
+  const scopedPath = repo({
+    [agents]: "# Project\n- Never use any.\n",
+    [lint]: JSON.stringify({
+      rules: { "typescript/no-explicit-any": "error" },
+      overrides: [{ files: ["tests/**/*.ts"], rules: { "typescript/no-explicit-any": "off" } }],
+    }),
+  });
+  installOxlint(scopedPath);
+  const scoped = runFix({ path: scopedPath, apply: true });
+  expect(scoped.applied_fixes.filter((fix) => fix.kind === "prose-to-lint")).toEqual([]);
+  expect(scoped.manual_suggestions.some((s) => s.path === "AGENTS.md:2" && s.reason.includes("scoped overrides"))).toBe(true);
+  expect(read(scopedPath, agents)).toBe("# Project\n- Never use any.\n");
+
+  const nestedPath = repo({
+    "packages/app/AGENTS.md": "- Never use var.\n",
+    [lint]: '{"rules":{"no-var":"error"}}',
+  });
+  installOxlint(nestedPath);
+  const nested = runFix({ path: nestedPath, apply: true });
+  expect(nested.applied_fixes.filter((fix) => fix.kind === "prose-to-lint")).toEqual([]);
+  expect(nested.manual_suggestions.some((s) => s.path === "packages/app/AGENTS.md:1")).toBe(true);
+  expect(read(nestedPath, "packages/app/AGENTS.md")).toBe("- Never use var.\n");
+});
+
 test("plans supported Biome rules and rolls back unsuccessful probes without changing existing settings", () => {
   const original = '{"linter":{"rules":{"recommended":false}}}';
   const prose = "Never use `any`\nPrefer const over let\nNo unused variables\n";

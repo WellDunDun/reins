@@ -90,6 +90,17 @@ test("exports a saved private Harbor 1.4 suite and separate-verifier artifacts f
   expect(readdirSync(smaller.out_dir)).toEqual([smaller.tasks[0].slug]);
   expect(existsSync(join(smaller.tasks[0].path, "environment/repo.tar.gz"))).toBe(false);
   expect(read(smaller.tasks[0].path, "environment/Dockerfile")).toContain("COPY reins-probe.js");
+  const mixedNoSnap = exportHarborTasks({
+    targetDir: root,
+    cases: [lint, docs, recovery, skill],
+    includeSnapshot: false,
+  });
+  expect(mixedNoSnap.tasks.map((t) => t.kind)).toEqual(["lint-fixture"]);
+  expect(mixedNoSnap.skipped_cases?.map((s) => s.kind)).toEqual([
+    "doc-drift-check",
+    "recovery-regression",
+    "skill-guard",
+  ]);
 });
 
 test("the archive excludes nested secrets, tokens in source code, symlinks and generated directories", () => {
@@ -166,6 +177,12 @@ test("directory overlays reject traversal, credentials, and links even in dry ru
   put(root, "after/SKILL.md", "after");
   const result = runHarborAb(options);
   expect(read(result.workspace_dir, "candidate/reins-aa/environment/reins-overlay/SKILL.md")).toBe("after");
+  for (const side of ["baseline", "candidate"] as const) {
+    const dockerfile = read(result.workspace_dir, `${side}/reins-aa/environment/Dockerfile`);
+    expect(dockerfile).toContain(
+      "RUN rm -rf '/app/.agents/skills/example' && mkdir -p '/app/.agents/skills/example'\nCOPY reins-overlay/ /app/.agents/skills/example/",
+    );
+  }
   for (const targetRelPath of ["../escape", "/abs", "inside/../escape", "a\nRUN false", ".env"]) {
     expect(() => runHarborAb({ ...options, targetRelPath })).toThrow();
   }

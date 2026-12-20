@@ -36,6 +36,7 @@ export interface HarborExportResult {
   out_dir: string;
   tasks_exported: number;
   tasks: Array<{ id: string; slug: string; kind: ReplayCase["kind"]; path: string; has_oracle: boolean }>;
+  skipped_cases?: Array<{ id: string; kind: ReplayCase["kind"]; reason: string }>;
 }
 
 function directory(path: string): string {
@@ -360,12 +361,26 @@ function privateDir(root: string, path: string): string {
 export function exportHarborTasks(options: HarborExportOptions): HarborExportResult {
   const root = resolve(options.targetDir);
   const validate = Schema.decodeSync(ReplayCaseSchema);
-  const cases = suite(options, root).slice(0, options.maxCases).map((entry) => validate(entry));
+  const includeSnapshot = options.includeSnapshot !== false;
+  const skipped: Array<{ id: string; kind: ReplayCase["kind"]; reason: string }> = [];
+  const allCases = suite(options, root).map((entry) => validate(entry));
+  const eligible = includeSnapshot
+    ? allCases
+    : allCases.filter((entry) => {
+      if (entry.kind === "lint-fixture") {return true;}
+      skipped.push({
+        id: entry.id,
+        kind: entry.kind,
+        reason: "Requires repository snapshot (rerun without --no-snapshot)",
+      });
+      return false;
+    });
+  const cases = eligible.slice(0, options.maxCases);
   const out = privateDir(root, options.outDir ?? ".reins/harbor-tasks");
   chmodSync(out, 0o700);
   const stage = mkdtempSync(join(out, ".export-"));
   try {
-    const files = cases.length && options.includeSnapshot !== false ? snapshot(root, stage, out) : undefined;
+    const files = cases.length && includeSnapshot ? snapshot(root, stage, out) : undefined;
     const repo = project(files, cases.some((entry) => entry.kind === "lint-fixture" || entry.kind === "recovery-regression"));
     const tasks = cases.map((entry) => {
       const slug = "reins-" + entry.id.slice(5, 31);
@@ -407,7 +422,15 @@ ${plan.solve ?? "exit 1"}
       }
     }
     for (const task of tasks) {renameSync(join(stage, task.slug), task.path);}
-    return { command: "replay", action: "export-harbor", schema_version: "1.0", out_dir: out, tasks_exported: tasks.length, tasks };
+    return {
+      command: "replay",
+      action: "export-harbor",
+      schema_version: "1.0",
+      out_dir: out,
+      tasks_exported: tasks.length,
+      tasks,
+      ...(skipped.length ? { skipped_cases: skipped } : null),
+    };
   } finally {
     rmSync(stage, { recursive: true, force: true });
   }
@@ -562,7 +585,9 @@ export function runHarborAb(options: HarborAbOptions): HarborAbResult {
       const layerSource = join(env, "reins-overlay");
       if (existsSync(layerSource)) {throw new Error("Harbor task already contains an overlay");}
       copyTree(overlay, layerSource, "overlay");
-      const layer = `COPY reins-overlay${folder ? "/" : ""} /app/${target}${folder ? "/" : ""}`;
+      const layer = folder
+        ? `RUN rm -rf '/app/${target}' && mkdir -p '/app/${target}'\nCOPY reins-overlay/ /app/${target}/`
+        : `COPY reins-overlay /app/${target}`;
       writeFileSync(docker, `${base}${base.endsWith("\n") ? "" : "\n"}${layer}\n`);
     }
     const name = `${basename(workspace)}-${side}`;

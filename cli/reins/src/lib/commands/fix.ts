@@ -4,7 +4,7 @@ import {
   existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync,
   rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { isContainedInRoot } from "../checks/instructions";
 import { inspectRepoEnforcement, proveEnforcementRule } from "../enforcement/proof";
 import type { EnforcementProofResult, ProofRuleKind, RepoEnforcementContext } from "../enforcement/proof";
@@ -311,6 +311,10 @@ function applyProse(ctx: Context, edit: ProseEdit): EnforcementProofResult {
     if ((config && proof.config_path !== config) || (kind === "no-console" && /print\(/i.test(line) !== (proof.enforcer === "ruff"))) {
       return { ...proof, proven: false, diagnostic_excerpt: "Proof covers a different configuration or language" };
     }
+    const provenSource = inspectRepoEnforcement(root).sources.find((s) => s.path === proof.config_path);
+    if (provenSource?.scopedExemptions?.has(kind)) {
+      return { ...proof, proven: false, diagnostic_excerpt: "Linter config has scoped overrides disabling this rule for some files" };
+    }
     if (config && updated && readFileSync(writable(root, config), "utf8") !== updated) {
       throw new Error("Linter configuration changed during proof");
     }
@@ -337,8 +341,8 @@ function planProse(ctx: Context, check: HarnessCheck, enforcement: RepoEnforceme
     report.manual_suggestions.push({ code: check.code, path: location, reason, suggestion: check.fix });
   }
   if (path.split(sep).includes(".reins")) {return;}
-  if (basename(path) !== "AGENTS.md" || !lstatSync(local(root, path)).isFile()) {
-    review("Review scoped or adapter instructions manually");
+  if (path !== "AGENTS.md" || !lstatSync(local(root, path)).isFile()) {
+    review("Review nested, scoped, or adapter instructions manually");
     return;
   }
   const line = readFileSync(local(root, path), "utf8").split("\n")[index] ?? "";
@@ -348,6 +352,10 @@ function planProse(ctx: Context, check: HarnessCheck, enforcement: RepoEnforceme
     return;
   }
   const duplicate = check.code === "prose.duplicate-enforced" || check.code === "prose.duplicate-lint";
+  if (duplicate && enforcement.sources.some((s) => s.rules.has(kind) && s.scopedExemptions?.has(kind))) {
+    review("Linter config has scoped overrides disabling this rule for some files — review manually");
+    return;
+  }
   let config: string | undefined;
   if (!duplicate) {
     const dynamic = enforcement.sources.some((s) => s.enforcer !== "hook" && /\.[cm]?[jt]s$/.test(s.path));

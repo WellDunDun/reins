@@ -201,7 +201,7 @@ function collectProseTargets(root: string): Array<string> {
       const actual = realpathSync(filePath);
       if (!isContainedInRoot(root, actual) || seenReal.has(actual)) {return;}
       seenReal.add(actual);
-      candidates.push(filePath);
+      candidates.push(actual);
     } catch {
       // ignore broken symlinks
     }
@@ -211,7 +211,7 @@ function collectProseTargets(root: string): Array<string> {
     if (depth > 4) {return;}
     let entries: Array<Dirent>;
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
+      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     } catch {
       return;
     }

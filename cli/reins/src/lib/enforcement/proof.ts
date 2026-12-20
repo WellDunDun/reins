@@ -31,6 +31,7 @@ interface Source {
   enforcer: Enforcer;
   path: string;
   rules: Set<string>;
+  scopedExemptions?: Set<string>;
   restrictedImport?: string;
   scanner?: Array<string>;
   dynamic?: boolean;
@@ -91,6 +92,21 @@ function biome(source: Source, text: string): void {
     }
   }
   const actions = asRecord(asRecord(cfg.assist)?.actions);
+  if (Array.isArray(cfg.overrides)) {
+    for (const entry of cfg.overrides) {
+      const rules = asRecord(asRecord(asRecord(entry)?.linter)?.rules);
+      for (const group of Object.values(rules ?? {})) {
+        for (const [key, value] of Object.entries(asRecord(group) ?? {})) {
+          const name = BIOME_RULES.get(key);
+          const level = asRecord(value)?.level ?? value;
+          if (name && (level === "off" || level === "allow")) {
+            source.scopedExemptions ??= new Set();
+            source.scopedExemptions.add(name);
+          }
+        }
+      }
+    }
+  }
   if (asRecord(cfg.organizeImports)?.enabled === true || asRecord(actions?.source)?.organizeImports === "on") {
     source.rules.add("sort-imports");
   }
@@ -155,6 +171,9 @@ function jsRules(source: Source, raw: string): void {
   const extendsPackage = /["']?extends["']?\s*:\s*\[?\s*["']@cloudflare\/oxlint-config["']/.test(text);
   if (source.enforcer === "oxlint" && (inheritsPreset || extendsPackage)) {
     for (const name of CLOUDFLARE) {source.rules.add(name);}
+    source.scopedExemptions ??= new Set();
+    source.scopedExemptions.add("no-explicit-any");
+    source.scopedExemptions.add("typescript/no-explicit-any");
   }
 
   if (source.path.endsWith(".yml")) {
@@ -165,22 +184,27 @@ function jsRules(source: Source, raw: string): void {
       if (match) {readRule(source, match[1], tokensOf(match[2]).filter((v) => v !== "["));}
     }
   }
-  // Read only literal rule entries. Skip nested option objects and scoped
-  // Oxlint overrides so an exception for one glob cannot disable a global rule.
+  // Read only literal rule entries. Skip nested option objects and record scoped
+  // overrides that disable a rule so callers know coverage is partial.
   let depth = 0;
   let rulesDepth = -1;
   let overrideDepth = -1;
+  let overrideRulesDepth = -1;
   for (const [index, token] of tokens.entries()) {
     if (token === "{" || token === "[") {
       depth++;
       const key = tokens[index - 1] === ":" ? unquote(tokens[index - 2] ?? "") : "";
       if (key === "overrides") {overrideDepth = depth;}
-      if (key === "rules" && overrideDepth < 0) {rulesDepth = depth;}
+      if (key === "rules") {
+        if (overrideDepth < 0) {rulesDepth = depth;}
+        else {overrideRulesDepth = depth;}
+      }
     } else if (token === "}" || token === "]") {
       if (depth === rulesDepth) {rulesDepth = -1;}
+      if (depth === overrideRulesDepth) {overrideRulesDepth = -1;}
       if (depth === overrideDepth) {overrideDepth = -1;}
       depth--;
-    } else if (depth === rulesDepth && token === ":") {
+    } else if ((depth === rulesDepth || depth === overrideRulesDepth) && token === ":") {
       const array = tokens[index + 1] === "[";
       const start = index + (array ? 2 : 1);
       let end = start + 1;
@@ -192,7 +216,21 @@ function jsRules(source: Source, raw: string): void {
           end++;
         }
       }
-      readRule(source, unquote(tokens[index - 1]), tokens.slice(start, end));
+      if (depth === rulesDepth) {
+        readRule(source, unquote(tokens[index - 1]), tokens.slice(start, end));
+      } else {
+        const name = unquote(tokens[index - 1]).replace(/^@typescript-eslint\//, "typescript/");
+        const level = unquote(tokens[start] ?? "");
+        if (/^(?:off|0|allow)$/.test(level)) {
+          source.scopedExemptions ??= new Set();
+          source.scopedExemptions.add(name);
+          if (name.startsWith("typescript/")) {source.scopedExemptions.add(name.slice("typescript/".length));}
+          if (name === "import/no-default-export") {source.scopedExemptions.add("no-default-export");}
+          if (name === "import/order" || name === "simple-import-sort/imports") {
+            source.scopedExemptions.add("sort-imports");
+          }
+        }
+      }
     }
   }
   for (const name of source.rules) {
@@ -267,6 +305,15 @@ function ruff(source: Source, raw: string): boolean {
       source.rules.add("formatter");
       const style = section.match(/quote-style\s*=\s*["'](single|double)["']/)?.[1];
       if (style) {source.rules.add(`quotes-${style}`);}
+    }
+    if (group === "lint.per-file-ignores" || group === "per-file-ignores") {
+      for (const [code, kind] of RUFF_RULES) {
+        if (section.includes(`"${code}"`) || section.includes(`'${code}'`)) {
+          source.scopedExemptions ??= new Set();
+          source.scopedExemptions.add(kind);
+        }
+      }
+      continue;
     }
     if (group !== "" && group !== "lint") {continue;}
     for (const match of section.matchAll(/^\s*(?:lint\.)?(select|extend-select|ignore|extend-ignore)\s*=\s*\[([^\]]*)\]/gm)) {
