@@ -335,8 +335,18 @@ function replayLint(task: ReplayCase["task"], options: ReplayOptions): Outcome {
   const tool = source.enforcer;
   const config = resolve(root, options.linterConfigOverride ?? source.path);
   if (!existsSync(config)) {return { status: "failed", reason: "Missing linter configuration" };}
-  const binary = join(root, "node_modules", ".bin", tool);
-  const args = tool === "biome" ? ["lint", `--config-path=${config}`] : ["--config", config];
+  const effectTsgoBin = join(root, "node_modules", ".bin", "effect-tsgo");
+  const useEffectTsgo =
+    tool === "oxlint" &&
+    !options.linterConfigOverride &&
+    Boolean(source.needsEffectTsgo) &&
+    existsSync(effectTsgoBin);
+  const binary = useEffectTsgo ? effectTsgoBin : join(root, "node_modules", ".bin", tool);
+  const args = useEffectTsgo
+    ? ["oxlint", "--config", config]
+    : tool === "biome"
+      ? ["lint", `--config-path=${config}`]
+      : ["--config", config];
   // Flat ESLint configurations only apply to files inside the project.
   const dir = mkdtempSync(join(tool === "eslint" ? root : tmpdir(), "reins-replay-"));
   try {

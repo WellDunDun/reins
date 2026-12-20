@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { spawnSync } from "node:child_process";
 import { NodeRuntime, NodeServices } from "@effect/platform-node";
 import { Effect, Layer, Option } from "effect";
 import { Argument, CliError, Command, Flag } from "effect/cli";
@@ -11,7 +12,7 @@ import { renderTracesMarkdown } from "./lib/traces/analyzer";
 import { HARNESS_NAMES } from "./lib/types";
 import type { HarnessName } from "./lib/types";
 
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 
 const harnessFlag = Flag.Literals("harness", ["auto", ...HARNESS_NAMES] as const).pipe(
   Flag.withDefault("auto" as "auto" | HarnessName),
@@ -278,6 +279,10 @@ const recallCommand = Command.make(
 
 const repoPath = Argument.String("path").pipe(Argument.withDefault("."));
 const ruleFlag = Flag.Literals("rule", PROOF_RULE_KINDS).pipe(Flag.optional);
+const trustConfigFlag = Flag.Boolean("trust-config").pipe(
+  Flag.withDefault(false),
+  Flag.withDescription("Opt-in: execute dynamic JS/TS linter configs in a trusted repository"),
+);
 const evidenceFlags = {
   all: Flag.Boolean("all").pipe(Flag.withDefault(false), Flag.withDescription("Include traces from all projects")),
   harness: harnessFlag,
@@ -286,13 +291,73 @@ const evidenceFlags = {
   limit: limitFlag(200, "Maximum trace files per harness"),
 };
 
-const proveCommand = Command.make("prove", { path: repoPath, rule: ruleFlag }, ({ path, rule }) =>
-  Effect.gen(function* () {
-    const engine = yield* HarnessEngine;
-    const report = yield* engine.prove({ path, rule: Option.getOrUndefined(rule) });
-    console.log(JSON.stringify(report, null, 2));
-  }),
+const proveCommand = Command.make(
+  "prove",
+  { path: repoPath, rule: ruleFlag, trustConfig: trustConfigFlag },
+  ({ path, rule, trustConfig }) =>
+    Effect.gen(function* () {
+      const engine = yield* HarnessEngine;
+      const report = yield* engine.prove({ path, rule: Option.getOrUndefined(rule), trustConfig });
+      console.log(JSON.stringify(report, null, 2));
+    }),
 ).pipe(Command.withDescription("prove [path] — Test detected rules on violating and compliant fixtures"));
+
+function openInBrowser(filePath: string): void {
+  const [cmd, args] =
+    process.platform === "darwin"
+      ? ["open", [filePath]]
+      : process.platform === "win32"
+        ? ["cmd", ["/c", "start", "", filePath]]
+        : ["xdg-open", [filePath]];
+  const res = spawnSync(cmd, args, { stdio: "ignore" });
+  if (res.error || (res.status !== null && res.status !== 0)) {
+    const reason = res.error ? res.error.message : `exit code ${res.status}`;
+    console.error(`Warning: failed to open report via '${cmd}' (${reason}). Open manually: ${filePath}`);
+  }
+}
+
+const reportCommand = Command.make(
+  "report",
+  {
+    path: repoPath,
+    all: Flag.Boolean("all").pipe(Flag.withDefault(false), Flag.withDescription("Aggregate traces across all local repos")),
+    out: Flag.String("out").pipe(
+      Flag.withAlias("o"),
+      Flag.optional,
+      Flag.withDescription("HTML output path (default: ~/.reins/reports/<project|all>.html)"),
+    ),
+    open: Flag.Boolean("open").pipe(Flag.withDefault(false), Flag.withDescription("Open the generated HTML report in your browser")),
+    noTraces: Flag.Boolean("no-traces").pipe(Flag.withDefault(false), Flag.withDescription("Skip local trace scanning")),
+    trustConfig: trustConfigFlag,
+    limit: limitFlag(500, "Max trace files to scan (default: 500)"),
+    harness: harnessFlag,
+    dir: dirFlag,
+    cache: cacheFlag,
+    ledgerPath: optionalText("ledger"),
+    suppressionsPath: optionalText("suppressions"),
+  },
+  ({ path, all, out, open, noTraces, trustConfig, limit, harness, dir, cache, ledgerPath, suppressionsPath }) =>
+    Effect.gen(function* () {
+      const engine = yield* HarnessEngine;
+      const result = yield* engine.report({
+        path,
+        all,
+        outPath: Option.getOrUndefined(out),
+        noTraces,
+        trustConfig,
+        limit: limit > 0 ? limit : 500,
+        harness,
+        traceDir: Option.getOrUndefined(dir),
+        cachePath: Option.getOrUndefined(cache),
+        ledgerPath,
+        suppressionsPath,
+      });
+      if (open) {
+        openInBrowser(result.output_path);
+      }
+      console.log(JSON.stringify(result, null, 2));
+    }),
+).pipe(Command.withDescription("report [path] — Generate a single-file offline HTML visual dashboard"));
 
 const interventionsCommand = Command.make("interventions", {
   ...evidenceFlags,
@@ -304,6 +369,7 @@ const interventionsCommand = Command.make("interventions", {
   suppressionsPath: optionalText("suppressions"),
   id: optionalText("id"),
   rule: ruleFlag,
+  trustConfig: trustConfigFlag,
   target: optionalText("target").pipe(Flag.withDescription("Intervention destination or exact suppression key")),
   signature: optionalText("signature"),
   title: optionalText("title"),
@@ -355,15 +421,25 @@ const mcpCommand = Command.make(
     }),
 ).pipe(
   Command.withDescription(
-    "mcp — Start the Effect-powered MCP stdio server (reins_recall_fix, reins_recall_corrections, reins_doctor, reins_intelligence, reins_prove)",
+    "mcp — Start the Effect-powered MCP stdio server (reins_recall_fix, reins_recall_corrections, reins_doctor, reins_intelligence, reins_prove, reins_report)",
   ),
 );
 
 const rootCommand = Command.make("reins").pipe(
   Command.withDescription(
-    `reins v${VERSION} — Evidence-Driven Harness Engineering CLI (doctor [path], traces [path], recall <query>, prove [path], interventions, replay, mcp, init [path])`,
+    `reins v${VERSION} — Evidence-Driven Harness Engineering CLI (doctor [path], traces [path], report [path], recall <query>, prove [path], interventions, replay, mcp, init [path])`,
   ),
-  Command.withSubcommands([doctorCommand, tracesCommand, recallCommand, proveCommand, interventionsCommand, replayCommand, mcpCommand, initCommand]),
+  Command.withSubcommands([
+    doctorCommand,
+    tracesCommand,
+    reportCommand,
+    recallCommand,
+    proveCommand,
+    interventionsCommand,
+    replayCommand,
+    mcpCommand,
+    initCommand,
+  ]),
 );
 
 function formatCliError(error: unknown): string {

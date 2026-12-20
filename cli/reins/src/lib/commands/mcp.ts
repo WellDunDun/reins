@@ -8,10 +8,11 @@ import { asRecord, parseJsonRpcRequest } from '../schemas';
 import type { JsonObject, JsonRpcRequest } from '../schemas';
 import { loadTraceCache, recallFromEpisodes, syncTraceIndex } from "../traces/index-store";
 import { buildDoctorReport } from "./doctor";
+import { buildVisualReport } from "./report";
 import { collectTracesReport } from "./traces";
 
 const PROTOCOL_VERSION = "2024-11-05";
-const SERVER_VERSION = "0.4.0";
+const SERVER_VERSION = "0.5.0";
 
 const INTELLIGENCE_SIGNALS = ["read_hotspots", "model_shift", "deceptive_completions", "pruning", "all"] as const;
 type IntelligenceSignal = (typeof INTELLIGENCE_SIGNALS)[number];
@@ -110,6 +111,36 @@ const TOOLS = [
       properties: {
         rule: { type: "string", enum: [...PROOF_RULE_KINDS] },
         path: { type: "string", description: "Must match the server repository (--path or working directory)" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "reins_report",
+    description:
+      "Generate a private single-file offline HTML harness health dashboard (project-specific or machine-wide with all=true) under ~/.reins/reports/ and return its file path and summary metrics.",
+    annotations: { readOnlyHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Repository path (default: server working directory unless all=true)" },
+        all: {
+          type: "boolean",
+          description: "Generate a machine-wide general report across all indexed repositories (default: false)",
+          default: false,
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 5000,
+          default: 500,
+          description: "Max recent trace files to scan",
+        },
+        no_traces: {
+          type: "boolean",
+          default: false,
+          description: "Skip local trace scanning (project report only)",
+        },
       },
       additionalProperties: false,
     },
@@ -292,6 +323,30 @@ function callTool(
     const res = callIntelligenceTool(args, options);
     if (res.error) {return { isError: true, data: res.error };}
     return { data: res.data };
+  }
+  if (name === "reins_report") {
+    const isAll = args.all === true;
+    const trustedRoot = realpathSync(options.defaultPath ?? ".");
+    const target = resolve(typeof args.path === "string" && args.path ? args.path : trustedRoot);
+    if (!isAll && !existsSync(target)) {
+      return { isError: true, data: `Directory does not exist: ${target}` };
+    }
+    const isTrustedRepo = !isAll && realpathSync(target) === trustedRoot;
+    const limit = clampInt(args.limit, 500, 1, 5000);
+    // MCP never executes dynamic linter configs (trustConfig=false), only runs proofs on the
+    // operator-selected trusted root (never caller-selected checkouts), and writes to ~/.reins/reports/.
+    return {
+      data: buildVisualReport({
+        path: target,
+        all: isAll,
+        limit,
+        noTraces: args.no_traces === true,
+        trustConfig: false,
+        includeProof: isTrustedRepo,
+        traceDir: options.traceDir,
+        cachePath: options.cachePath,
+      }),
+    };
   }
   return { unknownTool: true, data: null };
 }

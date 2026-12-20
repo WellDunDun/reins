@@ -14,7 +14,7 @@ Stop piling fragile rules into `AGENTS.md`—and stop guessing why your agents g
 
 - **100% local & `$0` by default** — zero cloud lock-in, zero per-turn memory tax, zero external uploads without explicit opt-in.
 - **Cross-harness, repo-durable** — improvements live in your repo's types, linters, hooks, and skills so *every* model and harness benefits permanently.
-- **Fast native CLI + 5-tool MCP server** — bundled Effect 4 + `@effect/platform-node` runtime for Node.js and Bun; deterministic JSON output built for both humans and coding agents.
+- **Fast native CLI + 6-tool MCP server** — bundled Effect 4 + `@effect/platform-node` runtime for Node.js and Bun; deterministic JSON output and offline HTML visual dashboards (`reins report` / `reins_report`) built for both humans and coding agents.
 
 ---
 
@@ -74,11 +74,14 @@ Bloated `AGENTS.md` files add ~20% token drag without reliably stopping mistakes
 
 ## 30-Second Quickstart
 
-### 1. Audit your repo + mine real failures
+### 1. Audit your repo, mine failures & open the visual report
 
 ```bash
 # Full check: lean AGENTS.md + prose-to-lint audit + hooks/CI + 6-harness trace signals
 npx reins-cli@latest doctor .
+
+# Generate a single-file offline HTML visual dashboard and open it in your browser
+npx reins-cli@latest report . --open
 
 # Deterministic static check for CI (skips local traces)
 npx reins-cli@latest doctor . --no-traces
@@ -95,6 +98,8 @@ Reins inspects active rules in **Oxlint** (including `@cloudflare/oxlint-config`
 ```bash
 npx reins-cli@latest prove .
 npx reins-cli@latest prove . --rule no-explicit-any
+# Opt-in: execute dynamic JS/TS flat ESLint or custom Oxlint configs in a trusted checkout
+npx reins-cli@latest prove . --trust-config
 ```
 
 Add a live **`reins prove`** badge to your own repo by running `npx reins-cli@latest doctor . --no-traces` and `npx reins-cli@latest prove .` in a GitHub Actions workflow (see [.github/workflows/reins.yml](.github/workflows/reins.yml)).
@@ -122,13 +127,17 @@ npx reins-cli@latest replay run . --baseline-config old.json --candidate-config 
 
 > Local ledgers, suppressions, and replay snapshots live under `.reins/` (keep private artifacts out of version control). Replay never executes arbitrary commands copied from traces; any regression rejects promotion.
 
-### 4. Live error → fix recall (CLI + 5-tool MCP)
+### 4. Visual reports & live error → fix recall (CLI + 6-tool MCP)
 
 ```bash
+# Single-file offline HTML dashboard (~/.reins/reports/<project|all>.html, mode 0600)
+npx reins-cli@latest report . --open          # project-specific dashboard
+npx reins-cli@latest report --all --open      # machine-wide general dashboard across all repos
+
 # Sub-50ms local BM25 recall (21-day recency half-life + 1.5x boost for verified fixes)
 npx reins-cli@latest recall "Cannot find module './mcp-connection.cjs'"
 
-# Start the stdio MCP server (5 lean tools: reins_doctor, reins_recall_fix, reins_recall_corrections, reins_intelligence, reins_prove)
+# Start the stdio MCP server (6 lean tools: reins_doctor, reins_recall_fix, reins_recall_corrections, reins_intelligence, reins_prove, reins_report)
 npx reins-cli@latest mcp --path .
 ```
 
@@ -191,7 +200,7 @@ Reins routes every verified finding (`≥ 2` independent sessions outside a 5-mi
 - **`read_hotspots`** — files reread redundantly across sessions (check whether edits or missing context explain the thrash).
 - **`correction_spirals`** — repeated user steering on unresolved work.
 - **`deceptive_completions`** — completion claims with missing or contradictory tool evidence (always inspect the transcript before drawing conclusions about intent).
-- **`unused_skills` & `skill_associations`** — repo-local skills with 0 invocations (`≥ 5` sessions) or higher retry-loop/rollback rates (review-only; never auto-deleted).
+- **`unused_skills` & `skill_associations`** — diagnoses **why** each unused skill had 0 invocations (`model_retired` → review for archiving after confirming current-model performance, `trigger_gap` → relevant tasks ran and missed it so tighten `SKILL.md`, `no_relevant_tasks` → dormant/domain-specific so keep it, or `low_sample`) alongside adverse skill correlations (review-only; never auto-deleted).
 - **`model_shift`** — compares error, retry-loop, and rollback rates across model families alongside session counts and telemetry coverage.
 
 ---
@@ -200,6 +209,6 @@ Reins routes every verified finding (`≥ 2` independent sessions outside a 5-mi
 
 | Layer | Role | Source of truth |
 | :--- | :--- | :--- |
-| **CLI (`cli/reins`)** | Effect 4 execution engine: 6-harness trace mining, prose-to-lint audit, executable rule proofs, versioned interventions, scrubbed replay, BM25 recall, and 5-tool MCP server. | [cli/reins/src/index.ts](cli/reins/src/index.ts) |
+| **CLI (`cli/reins`)** | Effect 4 execution engine: 6-harness trace mining, prose-to-lint audit, executable rule proofs, versioned interventions, scrubbed replay, offline HTML visual reports, BM25 recall, and 6-tool MCP server. | [cli/reins/src/index.ts](cli/reins/src/index.ts) |
 | **Skill (`skill/Reins`)** | Agent control plane: teaches coding agents when to invoke `doctor`, `traces`, `prove`, `interventions`, `replay`, and `recall`, and how to graduate findings (`Workflows/Enforce.md`). | [skill/Reins/SKILL.md](skill/Reins/SKILL.md) |
 | **Human** | Steering plane: approves which verified findings become permanent lint rules, hooks, or skill prunes. | Repo PRs & reviews |

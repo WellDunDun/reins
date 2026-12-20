@@ -140,9 +140,9 @@ test("recurrence requires the expected recovery in each affected session", () =>
   const run = (...episodes: Array<TraceEpisode>) => runReplaySuite(cases, { targetDir, cachePath, episodes });
   const recent = episode("pi", "test failed at line 38");
   expect(run().skipped).toBe(1);
-  writeFileSync(cachePath, JSON.stringify({ version: 7, episodes: { row } }));
+  writeFileSync(cachePath, JSON.stringify({ version: 8, episodes: { row } }));
   expect(run().skipped).toBe(1);
-  writeFileSync(cachePath, JSON.stringify({ version: 7, episodes: { row: { ...row, cwd: targetDir } } }));
+  writeFileSync(cachePath, JSON.stringify({ version: 8, episodes: { row: { ...row, cwd: targetDir } } }));
   expect(run().passed).toBe(1);
   expect(run(recent).passed).toBe(1);
   expect(run(row, { ...recent, recoveries: [] }).failed).toBe(1);

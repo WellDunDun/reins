@@ -104,14 +104,20 @@ export function buildDoctorReport(options: DoctorOptions): DoctorReport {
         });
       }
 
+      const skillFixes = {
+        archive_or_prune: "Confirm the newest model handles these tasks unaided before archiving the skill.",
+        improve_trigger: "Clarify when to use the skill in its SKILL.md description or add a hook.",
+        keep_domain_specific: "Keep the skill until sessions cover its domain.",
+        review: "Review the SKILL.md trigger and gather more relevant sessions before pruning.",
+      };
       for (const sk of traceReport.unused_skills.slice(0, 5)) {
         checks.push({
           code: "traces.unused-skill",
           category: "traces",
           path: sk.path,
           status: "warn",
-          message: `Installed skill '${sk.skill}' (${sk.path}) had 0 invocations across ${sk.sessions_checked} matched sessions.`,
-          fix: `Review ${sk.path}: remove or archive it if newer models no longer need it, or clarify its trigger description.`,
+          message: `[${sk.reason}] Unused skill '${sk.skill}'. ${sk.explanation}`,
+          fix: skillFixes[sk.recommended_action],
         });
       }
 

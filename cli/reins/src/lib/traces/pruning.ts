@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import type { Dirent } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { isContainedInRoot } from "../checks/instructions";
@@ -11,8 +11,10 @@ import type {
   UnusedSkillSignal,
 } from "../types";
 import { collapseCorrelatedItems, computeEvidenceMetrics } from "./analyzer";
+import { isHarnessNoise, redactText } from "./parser";
 
 export interface InstalledSkill {
+  keywords: Array<string>;
   name: string;
   path: string;
 }
@@ -30,6 +32,78 @@ const REPO_SKILL_ROOTS = [
   "skills",
   "skill",
 ];
+
+const STOPWORDS = new Set((
+  "the and for are you your this that with from into onto over under only not but can all any has have had its our their " +
+  "they them him her she his hers ours yours theirs self myself yourself itself ourselves themselves " +
+  "don doesn didn isn aren wasn weren hasn haven hadn won wouldn couldn shouldn mustn ain " +
+  "everything something anything nothing everyone someone anyone everyone nobody " +
+  "when where what which how why who whom whose will would could should must may might before after then than also even still back " +
+  "here there both most many much very well just like want wants wanted good best real true false null none some same such able " +
+  "off out down away near far yet too via per etc yes please thanks thank sure okay " +
+  "use used uses using skill skills agent agents code codebase file files run runs running work works make makes made help user users " +
+  "name names description instructions instruction example examples command commands step steps tool tools task tasks " +
+  "always never often sometimes each every more about through these those other new old need needs project projects repo repository " +
+  "read reads write writes writing check checks add adds create creates created update updates updated change changes changed " +
+  "path paths first last next prev previous latest recent follow follows based build builds built find finds finding search " +
+  "page pages main text data one two three non item items set sets get gets current time times existing exist exists " +
+  "does done exact exactly without call calls called guide guides right left full turn turns reference references " +
+  "install installed installing effect effects app apps origin disk line lines list show edit edits value values type types " +
+  "state status config session sessions default defaults output input error errors fix fixes fixed test tests testing " +
+  "remove delete keep take takes give gives let lets see try put way ways part parts case cases mode info note " +
+  "rule rules doc docs spec plan issue issues branch commit push pull diff log logs start stop open close load save " +
+  "copy move pass fail failed passing thread threads window screen view views button click form field fields label title " +
+  "header footer body content block section group index key keys pair map array object string number boolean " +
+  "function method class module package import export return async await sync local remote global public private " +
+  "static common shared core base root src dist dir folder format style styles option options flag flags arg args " +
+  "param params result results response request message messages event events action actions handler source target " +
+  "active valid invalid empty clean simple basic quick fast slow high low large small long short today now already " +
+  "instead rather across around between during within since until while though although because whether unless " +
+  "however therefore otherwise actually really usually ensure avoid prefer include includes including support supports " +
+  "provide provides require requires required allow allows enable disable handle handles apply applies match matches " +
+  "report reports verify validate detect trigger triggers invoke invoked prompt prompts context model models " +
+  "workflow workflows setup overview summary details usage version web native github " +
+  "improve improves improved improving implement implements implemented implementing missing purpose auto"
+).split(" "));
+
+function domainWords(text: string): Array<string> {
+  return (text.toLowerCase().match(/[a-z][a-z0-9]{2,}/g) ?? []).filter((word) => !STOPWORDS.has(word));
+}
+
+function skillKeywords(name: string, path: string): Array<string> {
+  const slug = new Set(domainWords(name));
+  let text = "";
+  try {
+    const fd = openSync(path, "r");
+    try {
+      const buffer = Buffer.alloc(8 * 1024);
+      const bytesRead = readSync(fd, buffer);
+      text = redactText(buffer.toString("utf8", 0, bytesRead));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return [...slug];
+  }
+  const frontmatter = text.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+  const metadata = frontmatter?.[1].match(/^(?:name|description|triggers?|tags?):.*(?:\r?\n[ \t]+.*)*/gim) ?? [];
+  const metaWords = domainWords(metadata.join(" "));
+  const words = new Set(metaWords);
+  // Only fall back to title headings / opening summary when frontmatter lacks descriptive keywords
+  if (words.size < 3) {
+    const body = text.slice(frontmatter?.[0].length ?? 0);
+    const headings = body.match(/^#{1,2}\s+.+/gm)?.slice(0, 4) ?? [];
+    const leadLines = body
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("#") && !line.startsWith("```"))
+      .slice(0, 3);
+    for (const word of domainWords([...headings, ...leadLines].join(" ").slice(0, 500))) {
+      words.add(word);
+    }
+  }
+  return [...slug, ...[...words].filter((word) => !slug.has(word)).slice(0, 12)];
+}
 
 /**
  * Discover repo-local installed skills (`SKILL.md` under standard skill directories).
@@ -53,10 +127,10 @@ export function discoverInstalledRepoSkills(targetDir: string): Array<InstalledS
       if (!existsSync(skillFile)) {continue;}
       try {
         const real = realpathSync(skillFile);
-        if (!isContainedInRoot(root, real)) {continue;}
+        if (!isContainedInRoot(root, real) || !statSync(real).isFile()) {continue;}
         const name = basename(dirname(skillFile)).toLowerCase();
         if (!found.has(name)) {
-          found.set(name, { name, path: relative(root, skillFile) });
+          found.set(name, { name, path: relative(root, skillFile), keywords: skillKeywords(name, real) });
         }
       } catch {
         // ignore broken symlink
@@ -163,6 +237,140 @@ function repoScopeKey(ep: TraceEpisode): string {
   return JSON.stringify([proj, managed ? "" : ep.cwd.toLowerCase()]);
 }
 
+type RetiredSkill = ModelShift["retired_skill_candidates"][number];
+
+interface SessionIntent {
+  text: string;
+  terms: Set<string>;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+}
+
+function sessionIntent(ep: TraceEpisode): SessionIntent {
+  // Match strictly against validated user intent (non-instruction goal, user messages, user corrections)
+  // so injected system instructions, skill directories, and generic tool stdout never trigger false gaps.
+  const userMessages = ep.timeline_turns
+    .filter((turn) => turn.role === "user" && turn.kind === "message")
+    .map((turn) => turn.text);
+  const trimmedGoal = ep.goal.trim();
+  const safeGoal =
+    trimmedGoal &&
+    !isHarnessNoise(trimmedGoal) &&
+    !/^diff --git /i.test(trimmedGoal) &&
+    !(trimmedGoal.startsWith("{") && trimmedGoal.endsWith("}"))
+      ? trimmedGoal
+      : "";
+  const text = [
+    safeGoal,
+    ...userMessages,
+    ...ep.corrections.map((c) => c.user_correction),
+  ].join(" ").toLowerCase();
+  const terms = new Set(text.match(/[a-z0-9]+/g));
+  for (const compound of text.match(/[a-z0-9]+(?:[-_.][a-z0-9]+)+/g) ?? []) {terms.add(compound);}
+  return { text, terms };
+}
+
+function buildIntentIndex(episodes: Array<TraceEpisode>): {
+  intents: Map<TraceEpisode, SessionIntent>;
+  docFreq: Map<string, number>;
+} {
+  const intents = new Map<TraceEpisode, SessionIntent>();
+  const docFreq = new Map<string, number>();
+  for (const ep of episodes) {
+    const intent = sessionIntent(ep);
+    intents.set(ep, intent);
+    for (const term of intent.terms) {
+      docFreq.set(term, (docFreq.get(term) ?? 0) + 1);
+    }
+  }
+  return { intents, docFreq };
+}
+
+function diagnoseUnusedSkill(
+  installed: InstalledSkill,
+  episodes: Array<TraceEpisode>,
+  intents: Map<TraceEpisode, SessionIntent>,
+  docFreq: Map<string, number>,
+  retired?: RetiredSkill,
+): UnusedSkillSignal {
+  const { name, path, keywords } = installed;
+  const lowerName = name.toLowerCase();
+  const compound = /[-_.]/.test(lowerName) ? lowerName : "";
+  const slugParts = lowerName.split(/[-_.]+/).filter((part) => part.length >= 2);
+  const slugPhraseRe =
+    slugParts.length >= 2
+      ? new RegExp(`\\b${slugParts.map((part) => escapeRegExp(part)).join(String.raw`[\s_-]+`)}\\b`)
+      : null;
+  const distinctiveSingleName =
+    slugParts.length === 1 && lowerName.length >= 5 && !STOPWORDS.has(lowerName) ? lowerName : "";
+
+  // Drop background repo vocabulary that appears in >35% of sessions once corpus is >= 6 sessions.
+  const maxDocFreq = episodes.length >= 6 ? Math.floor(episodes.length * 0.35) : episodes.length;
+  const specificKeywords = keywords.filter((word) => (docFreq.get(word) ?? 0) <= maxDocFreq);
+  const singleNameAllowed =
+    distinctiveSingleName.length > 0 &&
+    (episodes.length < 6 || (docFreq.get(distinctiveSingleName) ?? 0) <= Math.floor(episodes.length * 0.5));
+
+  const hits = new Map<string, number>();
+  let relevant = 0;
+  let adverse = 0;
+  for (const ep of episodes) {
+    const intent = intents.get(ep) ?? sessionIntent(ep);
+    intents.set(ep, intent);
+    const { text, terms } = intent;
+    const directHit =
+      (compound.length > 0 && terms.has(compound)) ||
+      (slugPhraseRe !== null && slugPhraseRe.test(text)) ||
+      (singleNameAllowed && terms.has(distinctiveSingleName));
+    const matches = specificKeywords.filter((word) => terms.has(word));
+    if (!directHit && matches.length < 2) {continue;}
+    relevant++;
+    if (isAdverse(ep) || ep.error_count > 0 || ep.corrections.length > 0) {adverse++;}
+    if (directHit) {hits.set(lowerName, (hits.get(lowerName) ?? 0) + 1);}
+    for (const word of matches) {hits.set(word, (hits.get(word) ?? 0) + 1);}
+  }
+  const matched = [...hits].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([word]) => word);
+  const evidence = {
+    skill: name, path, sessions_checked: episodes.length, invocations: 0,
+    relevant_sessions: relevant, relevant_adverse_sessions: adverse,
+    prior_model_uses: retired?.older_sessions_with_skill ?? 0, matched_keywords: matched,
+  };
+  if (retired) {
+    const hasSpecificDomain = specificKeywords.length >= 2 || compound.length > 0 || singleNameAllowed;
+    const hasIntentCorpus = episodes.some((ep) => (intents.get(ep)?.terms.size ?? 0) > 0);
+    if (hasSpecificDomain && hasIntentCorpus && relevant === 0) {
+      const domainPreview = (specificKeywords.length > 0 ? specificKeywords : keywords).slice(0, 5);
+      return {
+        ...evidence, reason: "no_relevant_tasks", recommended_action: "keep_domain_specific",
+        explanation: `Used in ${evidence.prior_model_uses} older-model sessions, but 0 of ${episodes.length} ${retired.newest_family} sessions matched the skill's domain [${domainPreview.join(", ") || name}].`,
+      };
+    }
+    return {
+      ...evidence, reason: "model_retired", recommended_action: "archive_or_prune",
+      explanation: `Used in ${evidence.prior_model_uses} older-model sessions and 0 of ${episodes.length} sessions on ${retired.newest_family}.`,
+    };
+  }
+  if (relevant >= 2) {
+    return {
+      ...evidence, reason: "trigger_gap", recommended_action: "improve_trigger",
+      explanation: `${relevant} sessions matched [${matched.join(", ") || name}] (${adverse} with friction), but the skill never triggered.`,
+    };
+  }
+  if ((specificKeywords.length >= 2 || compound.length > 0 || singleNameAllowed) && relevant === 0) {
+    const domainPreview = (specificKeywords.length > 0 ? specificKeywords : keywords).slice(0, 5);
+    return {
+      ...evidence, reason: "no_relevant_tasks", recommended_action: "keep_domain_specific",
+      explanation: `0 of ${episodes.length} sessions matched the skill's domain [${domainPreview.join(", ") || name}].`,
+    };
+  }
+  return {
+    ...evidence, reason: "low_sample", recommended_action: "review",
+    explanation: `${relevant} of ${episodes.length} sessions matched the domain, leaving too little evidence to recommend pruning.`,
+  };
+}
+
 export function analyzeOfflinePruning(
   rawEpisodes: Array<TraceEpisode>,
   installedSkills: Array<InstalledSkill>,
@@ -176,26 +384,36 @@ export function analyzeOfflinePruning(
   const episodes = deduplicateEpisodes(rawEpisodes);
   const retryLoops = rankRetryLoops(episodes);
 
-  // Count skill invocations across matched sessions.
-  const invocationCounts = new Map<string, number>();
-  for (const ep of episodes) {
-    const uniqueInSession = new Set((ep.skills_invoked ?? []).map((s) => s.toLowerCase()));
-    for (const skill of uniqueInSession) {
-      invocationCounts.set(skill, (invocationCounts.get(skill) ?? 0) + 1);
-    }
-  }
-
+  const { shift, retirements } = modelShift(episodes);
   const unusedSkills: Array<UnusedSkillSignal> = [];
-  if (episodes.length >= minSessionsForUnused) {
+  if (installedSkills.length && episodes.length >= minSessionsForUnused) {
+    const invoked = new Set(episodes.flatMap((ep) => ep.skills_invoked.map((s) => s.toLowerCase())));
+    const { intents, docFreq } = buildIntentIndex(episodes);
     for (const installed of installedSkills) {
-      const count = invocationCounts.get(installed.name.toLowerCase()) ?? 0;
-      if (count === 0) {
-        unusedSkills.push({
-          skill: installed.name,
-          path: installed.path,
-          sessions_checked: episodes.length,
-          invocations: 0,
-        });
+      const name = installed.name.toLowerCase();
+      // A retired skill has historical invocations by definition. Evaluate its zero-use
+      // window only within the same repository and newest model family.
+      const retired = retirements.find(({ candidate }) =>
+        candidate.skill === name && candidate.newest_sessions >= minSessionsForUnused,
+      );
+      if (retired) {
+        // Do not emit an unqualified repo-wide unused-skill signal if another current harness
+        // still invokes this skill on the newest model family (it remains in model_shift.retired_skill_candidates).
+        const retiredHarness = retired.current[0]?.harness;
+        const invokedOnOtherCurrentHarness = episodes.some(
+          (ep) =>
+            ep.harness !== retiredHarness &&
+            modelFamily(ep.model)?.family === retired.candidate.newest_family &&
+            ep.skills_invoked.some((s) => s.toLowerCase() === name),
+        );
+        if (!invokedOnOtherCurrentHarness) {
+          const retiredIndex = buildIntentIndex(retired.current);
+          unusedSkills.push(
+            diagnoseUnusedSkill(installed, retired.current, retiredIndex.intents, retiredIndex.docFreq, retired.candidate),
+          );
+        }
+      } else if (!invoked.has(name)) {
+        unusedSkills.push(diagnoseUnusedSkill(installed, episodes, intents, docFreq));
       }
     }
   }
@@ -255,7 +473,7 @@ export function analyzeOfflinePruning(
   skillAssociations.sort((a, b) => b.delta - a.delta);
 
   return {
-    model_shift: modelShift(episodes),
+    model_shift: shift,
     unused_skills: unusedSkills,
     retry_loops: retryLoops,
     skill_associations: skillAssociations,
@@ -269,11 +487,13 @@ function modelFamily(raw = "") {
   if (gpt) {return { line: "gpt", family: gpt[0].replace(/-$/, "") };}
   const claude = name.match(/^claude-(opus|haiku|sonnet|fable)-(\d+)(?:[-.](\d{1,2})(?=-|$))?(?:-|$)/);
   if (claude) {return { line: claude[1], family: `claude-${claude[1]}-${claude[2]}${claude[3] ? `.${claude[3]}` : ""}` };}
+  const gemini = name.match(/^gemini-(\d+)(?:\.(\d+))?(?:-|$)/);
+  if (gemini) {return { line: "gemini", family: gemini[0].replace(/-$/, "") };}
   return null;
 }
 
-function modelShift(episodes: Array<TraceEpisode>): ModelShift {
-  const totals = new Map<string, Array<TraceEpisode>>();
+function modelShift(episodes: Array<TraceEpisode>) {
+  const totals = new Map<string, { family: string; harness: TraceEpisode["harness"]; rows: Array<TraceEpisode> }>();
   const cohorts = new Map<string, Map<string, Array<TraceEpisode>>>();
   let excluded = 0;
   for (const ep of episodes) {
@@ -283,25 +503,29 @@ function modelShift(episodes: Array<TraceEpisode>): ModelShift {
       continue;
     }
     const { line, family } = model;
-    if (!totals.has(family)) {totals.set(family, []);}
-    totals.get(family)?.push(ep);
+    const totalKey = `${family}\0${ep.harness}`;
+    const bucket = totals.get(totalKey);
+    if (bucket) {bucket.rows.push(ep);}
+    else {totals.set(totalKey, { family, harness: ep.harness, rows: [ep] });}
     if (!ep.project || ep.project === "unknown") {continue;}
     // Canonical project names bridge managed worktrees. Avoid combining
     // unrelated local directories with the same basename outside those layouts.
+    // Scope cohorts by harness too so cross-harness differences aren't misread as model shift.
     const managed = MANAGED_WORKTREE_RE.test(ep.cwd);
-    const key = JSON.stringify([ep.project, managed ? "" : ep.cwd, line]);
+    const key = JSON.stringify([ep.project, managed ? "" : ep.cwd, ep.harness, line]);
     const group = cohorts.get(key) ?? new Map<string, Array<TraceEpisode>>();
     cohorts.set(key, group);
     if (!group.has(family)) {group.set(family, []);}
     group.get(family)?.push(ep);
   }
-  const families = [...totals]
-    .sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }))
-    .map(([family, rows]) => {
+  const families = [...totals.values()]
+    .sort((a, b) => a.family.localeCompare(b.family, "en", { numeric: true }) || a.harness.localeCompare(b.harness))
+    .map(({ family, harness, rows }) => {
       const rate = (predicate: (ep: TraceEpisode) => boolean) =>
         Math.round((10_000 * rows.filter(predicate).length) / rows.length) / 10_000;
       return {
         family,
+        harness,
         telemetry_sparse: !rows.some((e) => e.skills_invoked.length),
         skill_sessions: rows.filter((e) => e.skills_invoked.length).length,
         sessions: rows.length,
@@ -310,42 +534,48 @@ function modelShift(episodes: Array<TraceEpisode>): ModelShift {
         rollback_rate: rate((e) => e.rollback_events.length > 0),
       };
     });
-  const candidates = retiredSkills(cohorts, families);
-  return { review_only: true, excluded_sessions: excluded, families, retired_skill_candidates: candidates };
+  const retirements = retiredSkills(cohorts, families);
+  const shift: ModelShift = {
+    review_only: true, excluded_sessions: excluded, families,
+    retired_skill_candidates: retirements.map(({ candidate }) => candidate),
+  };
+  return { shift, retirements };
 }
 
 function retiredSkills(cohorts: Map<string, Map<string, Array<TraceEpisode>>>, families: ModelShift["families"]) {
-  const candidates: ModelShift["retired_skill_candidates"] = [];
+  const familyNames = [...new Set(families.map((f) => f.family))];
+  const retirements: Array<{ candidate: RetiredSkill; current: Array<TraceEpisode> }> = [];
   for (const group of cohorts.values()) {
-    const ordered = families.filter((f) => group.has(f.family));
+    const ordered = familyNames.filter((name) => group.has(name));
     const newest = ordered.pop();
     if (!newest || !ordered.length) {continue;}
-    const current = group.get(newest.family) ?? [];
+    const current = group.get(newest) ?? [];
     if (current.length < 5) {continue;}
     const used = new Set(current.flatMap((e) => e.skills_invoked.map((s) => s.toLowerCase())));
     if (!used.size) {continue;}
     const counts = new Map<string, number>();
-    for (const ep of ordered.flatMap(({ family }) => group.get(family) ?? [])) {
+    for (const ep of ordered.flatMap((name) => group.get(name) ?? [])) {
       for (const skill of new Set(ep.skills_invoked.map((s) => s.toLowerCase())))
         {if (!used.has(skill)) {counts.set(skill, (counts.get(skill) ?? 0) + 1);}}
     }
-    for (const [skill, older_sessions_with_skill] of counts)
-      {if (older_sessions_with_skill >= 2) {
-        candidates.push({
+    for (const [skill, older_sessions_with_skill] of counts) {
+      if (older_sessions_with_skill >= 2) {
+        const candidate = {
           project: current[0].project,
           skill,
           older_sessions_with_skill,
-          newest_family: newest.family,
+          newest_family: newest,
           newest_sessions: current.length,
-        });
+        };
+        retirements.push({ candidate, current });
       }
     }
   }
-  candidates.sort(
-    (a, b) =>
+  retirements.sort(
+    ({ candidate: a }, { candidate: b }) =>
       b.older_sessions_with_skill - a.older_sessions_with_skill ||
       a.project.localeCompare(b.project) ||
       a.skill.localeCompare(b.skill),
   );
-  return candidates;
+  return retirements;
 }

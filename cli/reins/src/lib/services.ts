@@ -9,6 +9,8 @@ import { scaffoldRepo } from './commands/init';
 import type { InitOptions, InitResult } from './commands/init';
 import { buildRecallReport } from './commands/recall';
 import type { RecallOptions, RecallReport } from './commands/recall';
+import { buildVisualReport } from "./commands/report";
+import type { ReportOptions } from "./commands/report";
 import { collectTracesReport, collectTracesReportAsync } from './commands/traces';
 import type { TracesOptions } from './commands/traces';
 import { PrivacyGateError, MissingApiKeyError, DirectoryNotFoundError, ExternalApiError, FileIoError, ResponseDecodeError } from './errors';
@@ -157,6 +159,7 @@ export class HarnessEngine extends Context.Service<
   typeof commands & {
     readonly init: (options: InitOptions) => Effect.Effect<InitResult, DirectoryNotFoundError | FileIoError>;
     readonly recall: (options: RecallOptions) => Effect.Effect<RecallReport>;
+    readonly report: (options: ReportOptions) => Effect.Effect<ReturnType<typeof buildVisualReport>, DirectoryNotFoundError | FileIoError>;
     readonly traces: (options: TracesOptions) => Effect.Effect<TracesReport, ReinsError>;
     readonly writeOutput: (filePath: string, content: string) => Effect.Effect<string, FileIoError>;
   }
@@ -180,6 +183,21 @@ export class HarnessEngine extends Context.Service<
     }),
     recall: Effect.fn("HarnessEngine.recall")(function* (options: RecallOptions) {
       return yield* Effect.sync(() => buildRecallReport(options));
+    }),
+    report: Effect.fn("HarnessEngine.report")(function* (options: ReportOptions) {
+      const targetDir = resolve(options.path);
+      if (!options.all && !existsSync(targetDir)) {
+        return yield* new DirectoryNotFoundError({ path: targetDir });
+      }
+      return yield* Effect.try({
+        try: () => buildVisualReport(options),
+        catch: (error) =>
+          new FileIoError({
+            path: targetDir,
+            operation: "build visual report for",
+            detail: error instanceof Error ? error.message : String(error),
+          }),
+      });
     }),
     traces: Effect.fn("HarnessEngine.traces")(function* (options: TracesOptions) {
       const targetDir = resolve(options.path);

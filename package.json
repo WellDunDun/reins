@@ -1,7 +1,7 @@
 {
   "name": "reins",
   "type": "module",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Evidence-driven harness engineering CLI — lean AGENTS.md checks, hooks & back-pressure, and trace-mined recurring fixes",
   "scripts": {
     "dev": "cd cli/reins && bun --watch src/index.ts",
@@ -9,8 +9,8 @@
     "test": "cd cli/reins && bun test",
     "doctor:self": "cd cli/reins && bun src/index.ts doctor ../.. --no-traces",
     "lint": "effect-tsgo oxlint --type-aware cli/reins/src",
-    "lint:fix": "oxlint --fix cli/reins/src",
-    "typecheck": "cd cli/reins && bunx tsc --noEmit"
+    "lint:fix": "effect-tsgo oxlint --fix cli/reins/src",
+    "typecheck": "cd cli/reins && bun run typecheck"
   },
   "license": "MIT",
   "devDependencies": {

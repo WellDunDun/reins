@@ -221,7 +221,7 @@ export function matchesTargetRepo(episode: Pick<TraceEpisode, "project" | "cwd">
   return episode.project.toLowerCase() === targetName;
 }
 
-function isHarnessNoise(text: string): boolean {
+export function isHarnessNoise(text: string): boolean {
   for (const pattern of HARNESS_NOISE_PATTERNS) {
     if (pattern.test(text)) {return true;}
   }
@@ -1408,55 +1408,23 @@ export function parseClaudeSession(filePath: string, redactPaths = true, config:
     }
   }
 
-  if (events.length === 0 && userMessages.length === 0) {return null;}
-
-  const project = canonicalProjectName(cwd);
-  const eligibleGoal = userMessages.find((m) => isIntentEligible(m.text))?.text ?? userMessages[0]?.text ?? "";
-  const { recoveries, corrections } = buildRecoveriesAndCorrections(
+  return finalizeEpisode({
     sessionId,
-    "claude-code",
-    project,
+    harness: "claude-code",
+    cwd,
+    firstTimestamp,
+    sourcePath: filePath,
+    stableMtimeMs,
+    model,
+    messages,
     events,
     userMessages,
+    commandsRun,
+    filesTouched,
+    skillsInvoked,
     redactPaths,
     config,
-  );
-
-  const retryLoops = detectRetryLoops(sessionId, "claude-code", project, events, redactPaths);
-  const rollbackEvents = [
-    ...new Set(
-      events.flatMap((ev) => {
-        if (ev.status !== "succeeded") {return [];}
-        const segment = extractRollbackSegment(ev.toolName, ev.inputText);
-        return segment ? [redactText(segment.replaceAll(/\s+/g, " ").trim(), redactPaths).slice(0, 180)] : [];
-      }),
-    ),
-  ].slice(0, 10);
-  const timelineTurns = buildTimelineTurns(events, userMessages, messages, redactPaths);
-
-  return {
-    session_id: sessionId,
-    harness: "claude-code",
-    project,
-    cwd: redactText(cwd, redactPaths),
-    timestamp: firstTimestamp || new Date(stableMtimeMs || Date.now()).toISOString(),
-    source_path: filePath,
-    source_mtime_ms: stableMtimeMs,
-    ...(model && { model }),
-    goal: redactText(eligibleGoal.replaceAll(/\s+/g, " ").trim(), redactPaths).slice(0, 260),
-    commands_run: [...new Set(commandsRun)].slice(0, 25),
-    files_touched: [...filesTouched].slice(0, 25),
-    skills_invoked: [...skillsInvoked].sort(),
-    ...sessionSignals(events, messages, userMessages, cwd, (s) => redactText(s, redactPaths)),
-    correction_spirals: spiralTurns(userMessages, config).size,
-    retry_loops: retryLoops,
-    rollback_events: rollbackEvents,
-    timeline_turns: timelineTurns,
-    tool_count: events.length,
-    error_count: events.filter((e) => e.status === "failed").length,
-    recoveries,
-    corrections,
-  };
+  });
 }
 
 export function parseCodexSession(filePath: string, redactPaths = true, config: SteeringConfig = {}): TraceEpisode | null {
@@ -1542,6 +1510,16 @@ export function parseCodexSession(filePath: string, redactPaths = true, config: 
         }
 
         const unwrapped = unwrapCodexInput(rawInput);
+        if (unwrapped !== rawInput.trim() && !args.workdir) {
+          // Strip quoted `cmd` string literal before matching outer `workdir:` so a search term
+          // like `rg "workdir: '/repo-b'"` inside `cmd` never overrides the real workdir argument.
+          const withoutCmd = rawInput.replace(
+            /\bcmd["']?\s*:\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/,
+            "",
+          );
+          const workdir = withoutCmd.match(/\bworkdir["']?\s*:\s*["'](\/[^"'\n]+)["']/)?.[1];
+          if (workdir) {args = { ...args, workdir };}
+        }
         const toolName = rawTool === "exec" && unwrapped !== rawInput.trim() ? "shell" : rawTool;
         const ev: ToolEvent = {
           seq: ++seq,
@@ -1594,55 +1572,23 @@ export function parseCodexSession(filePath: string, redactPaths = true, config: 
     }
   }
 
-  if (events.length === 0 && userMessages.length === 0) {return null;}
-
-  const project = canonicalProjectName(cwd);
-  const eligibleGoal = userMessages.find((m) => isIntentEligible(m.text))?.text ?? userMessages[0]?.text ?? "";
-  const { recoveries, corrections } = buildRecoveriesAndCorrections(
+  return finalizeEpisode({
     sessionId,
-    "codex",
-    project,
+    harness: "codex",
+    cwd,
+    firstTimestamp,
+    sourcePath: filePath,
+    stableMtimeMs,
+    model,
+    messages,
     events,
     userMessages,
+    commandsRun,
+    filesTouched,
+    skillsInvoked,
     redactPaths,
     config,
-  );
-
-  const retryLoops = detectRetryLoops(sessionId, "codex", project, events, redactPaths);
-  const rollbackEvents = [
-    ...new Set(
-      events.flatMap((ev) => {
-        if (ev.status !== "succeeded") {return [];}
-        const segment = extractRollbackSegment(ev.toolName, ev.inputText);
-        return segment ? [redactText(segment.replaceAll(/\s+/g, " ").trim(), redactPaths).slice(0, 180)] : [];
-      }),
-    ),
-  ].slice(0, 10);
-  const timelineTurns = buildTimelineTurns(events, userMessages, messages, redactPaths);
-
-  return {
-    session_id: sessionId,
-    harness: "codex",
-    project,
-    cwd: redactText(cwd, redactPaths),
-    timestamp: firstTimestamp || new Date(stableMtimeMs || Date.now()).toISOString(),
-    source_path: filePath,
-    source_mtime_ms: stableMtimeMs,
-    ...(model && { model }),
-    goal: redactText(eligibleGoal.replaceAll(/\s+/g, " ").trim(), redactPaths).slice(0, 260),
-    commands_run: [...new Set(commandsRun)].slice(0, 25),
-    files_touched: [...filesTouched].slice(0, 25),
-    skills_invoked: [...skillsInvoked].sort(),
-    ...sessionSignals(events, messages, userMessages, cwd, (s) => redactText(s, redactPaths)),
-    correction_spirals: spiralTurns(userMessages, config).size,
-    retry_loops: retryLoops,
-    rollback_events: rollbackEvents,
-    timeline_turns: timelineTurns,
-    tool_count: events.length,
-    error_count: events.filter((e) => e.status === "failed").length,
-    recoveries,
-    corrections,
-  };
+  });
 }
 
 interface EpisodeBuildInput {
@@ -1668,7 +1614,7 @@ function finalizeEpisode(input: EpisodeBuildInput): TraceEpisode | null {
   const {
     sessionId,
     harness,
-    cwd,
+    cwd: initialCwd,
     fallbackProject,
     firstTimestamp,
     sourcePath,
@@ -1686,6 +1632,10 @@ function finalizeEpisode(input: EpisodeBuildInput): TraceEpisode | null {
 
   if (events.length === 0 && userMessages.length === 0) {return null;}
 
+  const executionCwd = initialCwd;
+  const cwd = initialCwd && !SCRATCH_CWD_RE.test(initialCwd)
+    ? initialCwd
+    : resolveDominantRepoCwd(initialCwd, events.flatMap(rawWorkspacePaths));
   const projectFromCwd = canonicalProjectName(cwd);
   const project = projectFromCwd !== "unknown" ? projectFromCwd : canonicalProjectName(fallbackProject ?? "");
   const eligibleGoal = userMessages.find((m) => isIntentEligible(m.text))?.text ?? userMessages[0]?.text ?? "";
@@ -1724,7 +1674,7 @@ function finalizeEpisode(input: EpisodeBuildInput): TraceEpisode | null {
     commands_run: [...new Set(commandsRun)].slice(0, 25),
     files_touched: [...filesTouched].slice(0, 25),
     skills_invoked: [...skillsInvoked].sort(),
-    ...sessionSignals(events, messages, userMessages, cwd, (s) => redactText(s, redactPaths)),
+    ...sessionSignals(events, messages, userMessages, executionCwd || cwd, (s) => redactText(s, redactPaths)),
     correction_spirals: spiralTurns(userMessages, config).size,
     retry_loops: retryLoops,
     rollback_events: rollbackEvents,
@@ -1739,11 +1689,31 @@ function finalizeEpisode(input: EpisodeBuildInput): TraceEpisode | null {
 const INTERNAL_HARNESS_PATH_RE =
   /^(?:\/(?:tmp|var\/folders|dev)(?:\/|$))|(?:^|\/)(?:\.gemini|\.t3\/userdata|\.claude|\.codex|\.cursor|\.pi|\.opencode|\.reins)(?:\/|$)/i;
 
+function findEnclosingGitRoot(startDir: string): string {
+  const home = homedir();
+  let current = resolve(startDir);
+  if (!existsSync(current)) {return "";}
+  for (let depth = 0; depth < 12; depth++) {
+    if (current === "/" || current === home) {break;}
+    if (existsSync(join(current, ".git"))) {return current;}
+    const parent = dirname(current);
+    if (parent === current) {break;}
+    current = parent;
+  }
+  return "";
+}
+
 function inferWorkspaceRootFromPath(rawPath: string): string {
   const cleaned = rawPath.trim().replaceAll(/^["']|["']$/g, "");
   if (!cleaned.startsWith("/")) {
     return "";
   }
+  if (INTERNAL_HARNESS_PATH_RE.test(cleaned)) {
+    return "";
+  }
+  const candidateDir = cleaned.endsWith("/") ? resolve(cleaned) : dirname(cleaned);
+  const gitRoot = findEnclosingGitRoot(candidateDir);
+  if (gitRoot) {return gitRoot;}
   const repoRoots: Array<RegExp> = [
     /^(.+?\/Documents\/GitHub\/[^/]+)(?:\/|$)/,
     /^(.+?\/\.t3\/worktrees\/[^/]+(?:\/[^/]+)?)(?:\/|$)/,
@@ -1756,10 +1726,53 @@ function inferWorkspaceRootFromPath(rawPath: string): string {
     const m = cleaned.match(re);
     if (m?.[1]) {return m[1];}
   }
-  if (INTERNAL_HARNESS_PATH_RE.test(cleaned)) {
-    return "";
+  return candidateDir;
+}
+
+const SCRATCH_CWD_RE = /^(?:\/(?:tmp|private\/tmp|var\/folders)(?:\/|$))|(?:^|\/)\.t3\/scratch(?:\/|$)/i;
+
+function rawWorkspacePaths({ args, toolName, inputText }: ToolEvent): Array<string> {
+  const paths: Array<string> = [];
+  for (const key of ["file_path", "filePath", "path", "Path", "TargetFile", "AbsolutePath", "SearchPath"]) {
+    const value = args?.[key];
+    if (typeof value === "string" && value.startsWith("/")) {paths.push(value);}
   }
-  return dirname(cleaned);
+  for (const key of ["target_directory", "SearchDirectory", "DirectoryPath", "workdir", "cwd", "Cwd"]) {
+    const value = args?.[key];
+    if (typeof value === "string" && value.startsWith("/")) {paths.push(value + "/");}
+  }
+  if (FILE_PATH_TOOLS.has(toolName)) {
+    if (!paths.length && inputText.startsWith("/")) {paths.push(inputText);}
+  } else if (!paths.length || SHELL_TOOLS.has(toolName) || toolName === "apply_patch") {
+    // Inspect original inputs before files_touched loses absolute prefixes and repeated paths.
+    const absolute = /(?:^|[\s=;(:])(?:(cd)\s+(?:--\s+)?)?(?:"(\/[^"\n]+)"|'(\/[^'\n]+)'|(\/[^\s"'&;|)<>]+))/g;
+    for (const match of inputText.matchAll(absolute)) {
+      const path = match[2] ?? match[3] ?? match[4];
+      if (path.startsWith("//")) {continue;}
+      if (match[1]) {paths.push(path + "/");}
+      else if (/\.[\w-]+$|\/Documents\/GitHub\//.test(path)) {paths.push(path);}
+    }
+  }
+  return paths;
+}
+
+export function resolveDominantRepoCwd(initialCwd: string, rawPaths: ReadonlyArray<string>): string {
+  if (initialCwd && !SCRATCH_CWD_RE.test(initialCwd)) {return initialCwd;}
+  const counts = new Map<string, number>();
+  for (const path of rawPaths) {
+    const root = inferWorkspaceRootFromPath(path);
+    if (!root || root === "/" || SCRATCH_CWD_RE.test(root)) {continue;}
+    counts.set(root, (counts.get(root) ?? 0) + 1);
+  }
+  let best = initialCwd;
+  let highest = 0;
+  for (const [root, count] of counts) {
+    if (count > highest) {
+      best = root;
+      highest = count;
+    }
+  }
+  return best;
 }
 
 function cleanCursorUserText(raw: string): string {
@@ -1850,16 +1863,6 @@ export function parseCursorSession(
           const callId = String(b.id ?? `call_${seq}`);
           const inputObj = asRecord(b.input) ?? {};
           const inputText = summarizeToolInput(toolName, inputObj);
-          if (!cwd) {
-            const candidatePath =
-              typeof inputObj.path === "string"
-                ? inputObj.path
-                : typeof inputObj.target_directory === "string"
-                  ? inputObj.target_directory
-                  : "";
-            const inferred = inferWorkspaceRootFromPath(candidatePath);
-            if (inferred) {cwd = inferred;}
-          }
           const ev: ToolEvent = {
             seq: ++seq,
             callId,
@@ -2094,6 +2097,7 @@ export function parseAntigravitySession(
     const rec = parseJsonRecord(line);
     if (!rec) {continue;}
 
+    if (!cwd && typeof rec.cwd === "string") {cwd = rec.cwd;}
     const ts = typeof rec.created_at === "string" ? rec.created_at : "";
     if (ts && !firstTimestamp) {firstTimestamp = ts;}
     const type = String(rec.type ?? "");
@@ -2122,26 +2126,6 @@ export function parseAntigravitySession(
           const inputObj =
             typeof rawArgs === "string" ? (parseJsonRecord(rawArgs) ?? {}) : (asRecord(rawArgs) ?? {});
           const inputText = summarizeToolInput(toolName, inputObj);
-          if (!cwd) {
-            const pathCandidate =
-              typeof inputObj.Path === "string"
-                ? inputObj.Path
-                : typeof inputObj.TargetFile === "string"
-                  ? inputObj.TargetFile
-                  : typeof inputObj.AbsolutePath === "string"
-                    ? inputObj.AbsolutePath
-                    : typeof inputObj.SearchPath === "string"
-                      ? inputObj.SearchPath
-                      : typeof inputObj.SearchDirectory === "string"
-                        ? inputObj.SearchDirectory
-                        : typeof inputObj.DirectoryPath === "string"
-                          ? inputObj.DirectoryPath
-                          : typeof inputObj.CommandLine === "string"
-                            ? (inputObj.CommandLine.match(/\bcd\s+["']?(\/[^\s"'&;|]+)/)?.[1] ?? "")
-                            : "";
-            const inferred = inferWorkspaceRootFromPath(pathCandidate);
-            if (inferred) {cwd = inferred;}
-          }
           const ev: ToolEvent = {
             seq: ++seq,
             callId: `agy_${seq}`,
