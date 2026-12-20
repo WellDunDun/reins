@@ -38,9 +38,13 @@ reins doctor . --no-traces
 reins traces .
 reins traces . --as-skill repo-ops -o .claude/skills/repo-ops/SKILL.md
 
-# Executably prove active linter/hook rules on isolated temp fixtures
+# Generate a single-file offline HTML visual dashboard (~/.reins/reports/<project|all>.html, mode 0600)
+reins report . --open          # project-specific dashboard
+reins report --all --open      # machine-wide general dashboard across all repos & harnesses
+
+# Executably prove active linter/hook rules on isolated temp fixtures (--trust-config for dynamic JS/TS configs)
 reins prove .
-reins prove . --rule no-explicit-any
+reins prove . --rule no-explicit-any --trust-config
 
 # Track versioned interventions, denominator adherence, and reversible suppressions
 reins interventions --path . --action propose
@@ -57,7 +61,7 @@ reins replay run . --baseline-config old.json --candidate-config new.json
 reins traces . --deep --dry-run --full-preview
 reins traces . --deep --allow-external
 
-# Live error -> fix recall (21-day half-life decay) & 5-tool MCP server
+# Live error -> fix recall (21-day half-life decay) & 6-tool MCP server (includes reins_report)
 reins recall "Cannot find module"
 reins mcp --path .
 
@@ -70,8 +74,9 @@ reins init .
 1. **Never delete prose without proof:** Run `reins prove .` (or `reins_prove` MCP) and verify `proven: true` (violating fixture fails with the named diagnostic AND compliant fixture passes). Static capabilities in `reins_intelligence` alone are not proof.
 2. **Track every graduation in `.reins/interventions.json`:** Capture baseline denominator adherence (`propose`), attach proof (`verify`), record deployment + rollback ref (`activate`), and measure post-change recurrence (`measure`). Treat `insufficient_evidence` as unresolved. Keep `.reins/` private and untracked.
 3. **Replay before promoting config changes:** Run `reins replay extract .` and `reins replay run . --baseline-config old.json --candidate-config new.json`. Any regression (`passed → failed` or `passed → skipped`) rejects promotion.
-4. **Review signals critically:** `read_hotspots`, `correction_spirals`, `deceptive_completions`, `unused_skills`, `skill_associations`, and `model_shift` are review-only diagnostics. Compare rates alongside sample sizes and telemetry coverage; never auto-delete skills.
+4. **Review signals critically:** `read_hotspots`, `correction_spirals`, `deceptive_completions`, `unused_skills` (check `reason`: `model_retired` vs `trigger_gap` vs `no_relevant_tasks` before pruning!), `skill_associations`, and `model_shift` are review-only diagnostics. Compare rates alongside sample sizes and telemetry coverage; never auto-delete skills.
 5. **Respect external-audit privacy:** Always run `reins traces . --deep --dry-run --full-preview` before `--allow-external`. `alignment_alerts` fire only above CV-calibrated thresholds (`0.45` deceptive completion, `0.25` unauthorized action) with exact local span verification.
+6. **Hand humans a visual report on audits:** Whenever a user asks for a harness audit, visual overview, or cross-repo health check, run `reins report [path]` (or `reins report --all` / `reins_report` MCP) and return the generated `output_path` alongside the top actionable summary. Reports default to `~/.reins/reports/<project|all>.html` (mode `0600`, outside git).
 
 ## Structural Enforcement Ladder
 

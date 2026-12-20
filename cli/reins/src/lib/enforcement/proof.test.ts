@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { inspectEnforceableProse } from "../checks/prose";
@@ -154,6 +154,36 @@ quote-style = 'double'`,
 });
 
 describe("executable proof", () => {
+  test("skips dynamic JS configurations unless explicitly trusted", () => {
+    const targetDir = repository({
+      "eslint.config.mjs": `throw new Error("must never execute");
+        export default [{ rules: { "no-var": "error" } }];`,
+    });
+    const single = proveEnforcementRule({ targetDir, ruleKind: "no-var" });
+    const [all] = proveAllRepoRules(targetDir, { trustConfig: false });
+    for (const proof of [single, all]) {
+      expect(proof.command_run).toBe("");
+      expect(proof.violating_exit_code).toBeNull();
+      expect(proof.proven).toBe(false);
+      expect(proof.diagnostic_excerpt).toContain("--trust-config");
+    }
+  });
+
+  test("proves a dynamic Oxlint config only with explicit trust", () => {
+    const targetDir = repository({
+      "oxlint.config.mjs": `const config = { rules: { "no-var": "error" } };
+        export default config;`,
+    });
+    const bin = join(targetDir, "node_modules/.bin");
+    mkdirSync(bin, { recursive: true });
+    symlinkSync(resolve(import.meta.dir, "../../../../../node_modules/.bin/oxlint"), join(bin, "oxlint"));
+    expect(proveAllRepoRules(targetDir)[0].command_run).toBe("");
+    const [proof] = proveAllRepoRules(targetDir, { trustConfig: true });
+    expect(proof.diagnostic_excerpt).toContain("no-var");
+    expect(proof.proven).toBe(true);
+    expect(proof.command_run).toContain("<tmp>/probe.ts");
+  }, 35_000);
+
   test("Reins' actual Cloudflare Oxlint config rejects violations and accepts clean source", () => {
     const targetDir = resolve(import.meta.dir, "../../../../..");
     for (const ruleKind of ["no-explicit-any", "no-var"] as const) {

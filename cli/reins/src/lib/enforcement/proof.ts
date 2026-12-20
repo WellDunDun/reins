@@ -34,6 +34,7 @@ interface Source {
   restrictedImport?: string;
   scanner?: Array<string>;
   dynamic?: boolean;
+  needsEffectTsgo?: boolean;
 }
 
 export interface RepoEnforcementContext {
@@ -203,25 +204,37 @@ function jsRules(source: Source, raw: string): void {
     if (name === "import/no-default-export") {source.rules.add("no-default-export");}
     if (name === "import/order" || name === "simple-import-sort/imports") {source.rules.add("sort-imports");}
   }
+  if (source.enforcer === "oxlint" && (/@effect\/tsgo\b|["']effecttsgo\//.test(text))) {
+    source.needsEffectTsgo = true;
+  }
+  const effectPresetMatch = text.match(
+    /\bimport\s*\{\s*[\w$]+(?:\s+as\s+([\w$]+))?\s*\}\s*from\s*["']@effect\/tsgo\/oxlint-presets["']/,
+  );
+  const effectPresetDefault = text.match(
+    /\bimport\s*\{\s*([\w$]+)\s*\}\s*from\s*["']@effect\/tsgo\/oxlint-presets["']/,
+  );
+  const effectPreset = effectPresetMatch?.[1] ?? effectPresetDefault?.[1];
   if (/\.[cm]?[jt]s$/.test(source.path)) {
-    source.dynamic = !declarativeConfig(text, preset);
+    source.dynamic = !declarativeConfig(text, [preset, effectPreset].filter((v): v is string => Boolean(v)));
   }
 }
 
 // Only allow the linter to load a literal config, optionally wrapped in
-// defineConfig with the known preset. Inspection itself never imports JS.
-function declarativeConfig(text: string, preset?: string): boolean {
+// defineConfig with the known presets. Inspection itself never imports JS.
+function declarativeConfig(text: string, presets: Array<string> = []): boolean {
   const body = text
     .replace(/^\s*import\s+[\w$]+\s+from\s+["']@cloudflare\/oxlint-config["']\s*;?/m, "")
+    .replace(/^\s*import\s*\{[^}]+\}\s*from\s*["']@effect\/tsgo\/oxlint-presets["']\s*;?/m, "")
     .replace(/^\s*import\s*{\s*defineConfig\s*}\s*from\s*["'](?:oxlint|eslint\/config)["']\s*;?/m, "")
     .trim().replace(/^(?:export\s+default\s+|module\.exports\s*=\s*)/, "")
     .replace(/;\s*$/, "").replace(/^defineConfig\s*\(([\s\S]*)\)$/, "$1");
+  const presetSet = new Set(presets);
   const tokens = tokensOf(body);
   return tokens.every((token, i) => {
     if (/^["']/.test(token) || /^(?:true|false|null|\d+|[{}[\],:])$/.test(token)) {return true;}
     if (/^[\w$]+$/.test(token) && tokens[i + 1] === ":") {return true;}
-    if (!preset) {return false;}
-    return token === preset || token === "." || token === "?" ||
+    if (presetSet.size === 0) {return false;}
+    return presetSet.has(token) || token === "." || token === "?" ||
       (token === "(" && tokens[i - 1] === ".") || token === ")" ||
       (tokens[i - 1] === "." && /^(?:env|rules|ignorePatterns|overrides)$/.test(token));
   });
@@ -328,7 +341,7 @@ function hooks(root: string): Array<Source> {
 }
 
 const CONFIGS: Array<[Enforcer, Array<string>]> = [
-  ["oxlint", ["oxlint.config.ts", "oxlint.config.mjs", ".oxlintrc.json"]],
+  ["oxlint", ["oxlint.config.ts", "oxlint.config.mjs", "oxlint.config.js", ".oxlintrc.json"]],
   ["eslint", ["eslint.config.ts", "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs",
     ".eslintrc.json", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.yml"]],
   ["biome", ["biome.json", "biome.jsonc"]],
@@ -412,18 +425,22 @@ function fixtureFor(source: Source, kind: ProofRuleKind, pattern?: string): Fixt
 interface ProofOptions {
   targetDir: string;
   ruleKind: ProofRuleKind;
+  trustConfig?: boolean;
   customCommand?: string;
   pattern?: string;
 }
 
 function commandFor(root: string, source: Source, options: ProofOptions): Array<string> {
+  if (source.dynamic && options.trustConfig !== true) {return [];}
   const config = join(root, source.path);
   if (options.customCommand) {
     return options.customCommand.trim().match(/"[^"]+"|'[^']+'|\S+/g)?.map(unquote) ?? [];
   }
-  if (source.dynamic) {return [];}
   switch (source.enforcer) {
-    case "oxlint": return ["oxlint", "--config", config];
+    case "oxlint":
+      return source.needsEffectTsgo && existsSync(join(root, "node_modules/.bin/effect-tsgo"))
+        ? ["effect-tsgo", "oxlint", "--config", config]
+        : ["oxlint", "--config", config];
     case "eslint": return ["eslint", "--config", config];
     case "biome": return ["biome", options.ruleKind === "sort-imports" ? "check" : "lint", "--config-path", config];
     case "ruff": return ["ruff", "check", "--no-cache", "--no-fix", "--config", config];
@@ -434,7 +451,9 @@ function commandFor(root: string, source: Source, options: ProofOptions): Array<
 function prove(options: ProofOptions, sources: Array<Source>): EnforcementProofResult {
   const { ruleKind: kind, customCommand } = options;
   const root = resolve(options.targetDir);
-  const source = sources.find((s) => s.rules.has(kind) && !s.dynamic && (s.enforcer !== "hook" || s.scanner)) ??
+  const source = sources.find((s) =>
+    s.rules.has(kind) && (!s.dynamic || options.trustConfig === true) && (s.enforcer !== "hook" || s.scanner),
+  ) ??
     sources.find((s) => s.rules.has(kind)) ??
     (customCommand ? { enforcer: "hook", path: "", rules: new Set<string>() } satisfies Source : undefined);
   const result: EnforcementProofResult = {
@@ -447,8 +466,8 @@ function prove(options: ProofOptions, sources: Array<Source>): EnforcementProofR
   const fixture = fixtureFor(source, kind, options.pattern);
   const [tool, ...args] = commandFor(root, source, options);
   if (!tool || !fixture) {
-    result.diagnostic_excerpt = source.dynamic
-      ? "Skipped dynamic configuration. Only declarative config files can be loaded for proof."
+    result.diagnostic_excerpt = source.dynamic && options.trustConfig !== true
+      ? "Skipped dynamic configuration. Pass --trust-config in a trusted repository to execute it."
       : "No supported fixture or scanner for this configuration.";
     return result;
   }
@@ -473,7 +492,8 @@ function prove(options: ProofOptions, sources: Array<Source>): EnforcementProofR
     function run(content: string) {
       writeFileSync(file, `${content}\n`);
       const child = spawnSync(binary, argv, {
-        cwd, encoding: "utf8", timeout: 15_000, maxBuffer: 512 * 1024, killSignal: "SIGKILL",
+        cwd: tool === "effect-tsgo" ? root : cwd,
+        encoding: "utf8", timeout: 15_000, maxBuffer: 512 * 1024, killSignal: "SIGKILL",
         env: { ...env, HOME: cwd, TMPDIR: cwd },
       });
       const output = [child.stdout, child.stderr, child.error?.message].filter(Boolean).join("\n").trim();
@@ -498,8 +518,8 @@ export function proveEnforcementRule(options: ProofOptions): EnforcementProofRes
   return prove(options, inspectRepoEnforcement(options.targetDir).sources);
 }
 
-export function proveAllRepoRules(targetDir: string): Array<EnforcementProofResult> {
+export function proveAllRepoRules(targetDir: string, options: { trustConfig?: boolean } = {}): Array<EnforcementProofResult> {
   const { sources } = inspectRepoEnforcement(targetDir);
   return PROOF_RULE_KINDS.flatMap((ruleKind) => sources.some((s) => s.rules.has(ruleKind))
-    ? [prove({ targetDir, ruleKind }, sources)] : []);
+    ? [prove({ targetDir, ruleKind, trustConfig: options.trustConfig }, sources)] : []);
 }

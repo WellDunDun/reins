@@ -430,7 +430,7 @@ export function renderTracesMarkdown(report: TracesReport, asSkill?: string): st
     lines.push("## Pruning Candidates (Review Only)", "");
     for (const sk of report.unused_skills) {
       lines.push(
-        `- **Unused skill \`${sk.skill}\`** (\`${sk.path}\`): 0 invocations across ${sk.sessions_checked} matched session(s). Verify whether it is still needed before removing.`,
+        `- **Unused skill \`${sk.skill}\`** (\`${sk.path}\`) [${sk.reason}] ${sk.explanation}`,
       );
     }
     for (const assoc of report.skill_associations) {

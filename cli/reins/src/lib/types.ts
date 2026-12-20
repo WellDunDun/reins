@@ -112,7 +112,17 @@ export interface RankedCorrection extends UserCorrection, EvidenceMetrics {
 
 export interface RankedRetryLoop extends RetryLoopSignal, EvidenceMetrics {}
 
+export type UnusedSkillReason = "model_retired" | "trigger_gap" | "no_relevant_tasks" | "low_sample";
+export type UnusedSkillAction = "archive_or_prune" | "improve_trigger" | "keep_domain_specific" | "review";
+
 export interface UnusedSkillSignal {
+  reason: UnusedSkillReason;
+  recommended_action: UnusedSkillAction;
+  relevant_sessions: number;
+  relevant_adverse_sessions: number;
+  prior_model_uses: number;
+  matched_keywords: Array<string>;
+  explanation: string;
   skill: string;
   path: string;
   sessions_checked: number;
@@ -183,6 +193,7 @@ export interface ModelShift {
   excluded_sessions: number;
   families: Array<{
     family: string;
+    harness?: HarnessName;
     telemetry_sparse: boolean;
     skill_sessions: number;
     sessions: number;

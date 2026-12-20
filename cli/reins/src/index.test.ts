@@ -1732,6 +1732,7 @@ describe("iteration 5 offline evidence", () => {
     expect(shift.excluded_sessions).toBe(1);
     expect(shift.families.at(-1)).toEqual({
       family: "gpt-6.10",
+      harness: "codex",
       telemetry_sparse: false,
       skill_sessions: 5,
       sessions: 5,
@@ -1739,6 +1740,19 @@ describe("iteration 5 offline evidence", () => {
       rollback_rate: 0.2,
       retry_loop_rate: 0,
     });
+    // Same model family across two harnesses must stay separate in model_shift.families
+    const crossHarness = analyzeOfflinePruning(
+      [
+        { ...modelEpisode("cc-1", "claude-opus-5-5", []), harness: "claude-code" as const, error_count: 1 },
+        { ...modelEpisode("agy-1", "claude-opus-5-5", []), harness: "antigravity" as const, error_count: 0 },
+      ],
+      [],
+    ).model_shift;
+    expect(crossHarness.families).toHaveLength(2);
+    expect(crossHarness.families.map((f) => [f.family, f.harness, f.error_rate])).toEqual([
+      ["claude-opus-5.5", "antigravity", 0],
+      ["claude-opus-5.5", "claude-code", 1],
+    ]);
     expect(shift.retired_skill_candidates).toEqual([
       {
         project: "demo",
@@ -2014,7 +2028,14 @@ describe("offline session signals", () => {
 
     const listResp = handleMcpRequest({ jsonrpc: "2.0", id: 10, method: "tools/list" }, { traceDir });
     const toolNames = (listResp?.result?.tools ?? []).map((t) => t.name);
-    expect(toolNames).toEqual(["reins_recall_fix", "reins_recall_corrections", "reins_doctor", "reins_intelligence", "reins_prove"]);
+    expect(toolNames).toEqual([
+      "reins_recall_fix",
+      "reins_recall_corrections",
+      "reins_doctor",
+      "reins_intelligence",
+      "reins_prove",
+      "reins_report",
+    ]);
 
     // Write 2 Claude sessions with redundant reads + an unverified build claim.
     for (const sid of ["intel-1", "intel-2"]) {
@@ -2877,5 +2898,125 @@ describe("executable enforcement and intervention CLI", () => {
       (s) => s,
     );
     expect(sigChecks.deceptive_completions).toEqual([{ check: "checks", kind: "contradicted_claim", seq: 4 }]);
+  });
+
+  test("v0.5.0: unused-skill root-cause diagnosis, scratch-cwd repo attribution, and reins report CLI", () => {
+    // 1. Unused skill root-cause: trigger_gap vs no_relevant_tasks vs model_retired
+    const repoDir = makeTempDir("v05-skill-diag-");
+    mkdirSync(join(repoDir, ".claude", "skills", "stripe-billing"), { recursive: true });
+    writeFileSync(
+      join(repoDir, ".claude", "skills", "stripe-billing", "SKILL.md"),
+      "---\nname: stripe-billing\ndescription: Debug Stripe checkout webhooks, invoices, and subscription billing errors.\n---\n# Stripe Billing\n",
+      "utf8",
+    );
+    mkdirSync(join(repoDir, ".claude", "skills", "ios-release"), { recursive: true });
+    writeFileSync(
+      join(repoDir, ".claude", "skills", "ios-release", "SKILL.md"),
+      "---\nname: ios-release\ndescription: Build TestFlight IPA archives and App Store provisioning profiles.\n---\n# iOS Release\n",
+      "utf8",
+    );
+    mkdirSync(join(repoDir, ".claude", "skills", "legacy-lint-helper"), { recursive: true });
+    writeFileSync(
+      join(repoDir, ".claude", "skills", "legacy-lint-helper", "SKILL.md"),
+      "---\nname: legacy-lint-helper\ndescription: Legacy lint helper\n---\n",
+      "utf8",
+    );
+    const episodes = [
+      // 2 relevant Stripe sessions where stripe-billing never triggered (one with error)
+      { ...makeEp("s1", "v05-demo", [], true), goal: "Fix Stripe checkout webhook signature error on invoices", model: "gpt-6.3" },
+      { ...makeEp("s2", "v05-demo", [], false), goal: "Update Stripe subscription billing webhook handler", model: "gpt-6.3" },
+      { ...makeEp("s3", "v05-demo", [], false), goal: "Refactor database migrations", model: "gpt-6.3" },
+      { ...makeEp("s4", "v05-demo", [], false), goal: "Add unit test coverage", model: "gpt-6.3" },
+      { ...makeEp("s5", "v05-demo", [], false), goal: "Tighten TypeScript types", model: "gpt-6.3" },
+    ];
+    const pruning = analyzeOfflinePruning(episodes, discoverInstalledRepoSkills(repoDir));
+    const stripe = pruning.unused_skills.find((u) => u.skill === "stripe-billing");
+    const ios = pruning.unused_skills.find((u) => u.skill === "ios-release");
+    expect(stripe?.reason).toBe("trigger_gap");
+    expect(stripe?.recommended_action).toBe("improve_trigger");
+    expect(stripe?.relevant_sessions).toBe(2);
+    expect(ios?.reason).toBe("no_relevant_tasks");
+    expect(ios?.recommended_action).toBe("keep_domain_specific");
+
+    // 1b. Regression: generic coding words, background repo terms, and injected instruction/tool turns
+    //     must NOT cause false trigger_gap classifications.
+    const noisyRepoDir = makeTempDir("v05-noisy-skills-");
+    mkdirSync(join(noisyRepoDir, ".claude", "skills", "animate-expo"), { recursive: true });
+    writeFileSync(
+      join(noisyRepoDir, ".claude", "skills", "animate-expo", "SKILL.md"),
+      "---\nname: animate-expo\ndescription: Smooth spring transitions and gesture choreography for Expo.\n---\n# Animate Expo\nAlways build native runs on main thread and writes text data to page items.\n",
+      "utf8",
+    );
+    const noisyEpisodes = Array.from({ length: 8 }, (_, idx) => ({
+      ...makeEp(`n${idx}`, "expo-app", [], false),
+      goal: `Fix Expo build and text data layout on main page ${idx}`,
+      commands_run: ["npx expo run:ios", "bun test"],
+      files_touched: ["src/page.tsx", "src/thread.ts"],
+      timeline_turns: [
+        { role: "user" as const, kind: "instruction" as const, text: "Available skill: animate-expo spring choreography" },
+        { role: "assistant" as const, kind: "tool_ok" as const, text: "spring transitions choreography" },
+        { role: "user" as const, kind: "message" as const, text: `Check expo build output and current data items ${idx}` },
+      ],
+    }));
+    const noisyPruning = analyzeOfflinePruning(noisyEpisodes, discoverInstalledRepoSkills(noisyRepoDir));
+    const animateExpo = noisyPruning.unused_skills.find((u) => u.skill === "animate-expo");
+    expect(animateExpo?.reason).toBe("no_relevant_tasks");
+    expect(animateExpo?.relevant_sessions).toBe(0);
+
+    // 2. Scratch-workspace attribution resolves dominant edited repo
+    const scratchDir = makeTempDir("v05-scratch-trace-");
+    const traceFile = join(scratchDir, "scratch-session.jsonl");
+    const scratchRows = [
+      {
+        sessionId: "ses-scratch-1",
+        cwd: "/Users/dev/.t3/scratch/2026-12-20-debug-1234",
+        timestamp: "2026-12-20T12:00:00Z",
+        message: { role: "user", content: "Fix parser in target-repo" },
+      },
+      {
+        sessionId: "ses-scratch-1",
+        cwd: "/Users/dev/.t3/scratch/2026-12-20-debug-1234",
+        timestamp: "2026-12-20T12:00:01Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "t1", name: "Read", input: { file_path: "/Users/dev/Documents/GitHub/target-repo/src/a.ts" } },
+            { type: "tool_use", id: "t2", name: "Edit", input: { file_path: "/Users/dev/Documents/GitHub/target-repo/src/b.ts", old_string: "a", new_string: "b" } },
+          ],
+        },
+      },
+    ];
+    writeFileSync(traceFile, `${scratchRows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+    const scratchEp = parseClaudeSession(traceFile, true);
+    expect(scratchEp?.project).toBe("target-repo");
+
+    // 3. reins report CLI generates a self-contained offline HTML dashboard
+    writeFileSync(join(repoDir, "AGENTS.md"), "# Demo\n\nRun `bun test`.\n", "utf8");
+    symlinkSync("AGENTS.md", join(repoDir, "CLAUDE.md"));
+    const htmlOut = join(repoDir, "custom-report.html");
+    const repRes = runCli(["report", repoDir, "--no-traces", "--out", htmlOut]);
+    expect(repRes.exitCode).toBe(0);
+    const repJson = JSON.parse(repRes.stdout);
+    expect(repJson.command).toBe("report");
+    expect(repJson.output_path).toBe(htmlOut);
+    expect(existsSync(htmlOut)).toBe(true);
+    const html = readFileSync(htmlOut, "utf8");
+    expect(html).toContain("<!doctype html>");
+    expect(html).not.toMatch(/<(?:script|link)\b[^>]+https?:\/\//i);
+
+    // 4. reins_report MCP tool generates a private report and returns output_path + summary
+    const mcpTools = handleMcpRequest({ jsonrpc: "2.0", id: 10, method: "tools/list" }, { defaultPath: repoDir });
+    expect(JSON.stringify(mcpTools)).toContain("reins_report");
+    const mcpRep = handleMcpRequest(
+      { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "reins_report", arguments: { path: repoDir, no_traces: true } } },
+      { defaultPath: repoDir },
+    );
+    expect(mcpRep?.result?.isError).not.toBe(true);
+    const mcpPayload = JSON.parse(String(mcpRep?.result?.content?.[0]?.text ?? "{}"));
+    expect(mcpPayload.command).toBe("report");
+    expect(mcpPayload.scope).toBe("repo");
+    expect(String(mcpPayload.output_path)).toContain("/.reins/reports/");
+    expect(existsSync(String(mcpPayload.output_path))).toBe(true);
+    rmSync(String(mcpPayload.output_path), { force: true });
   });
 });

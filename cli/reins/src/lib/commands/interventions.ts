@@ -22,6 +22,7 @@ export interface InterventionOptions extends TracesOptions {
   ledgerPath?: string;
   id?: string;
   rule?: ProofRuleKind;
+  trustConfig?: boolean;
   scope: InterventionRecord["scope"];
   target?: string;
   kind?: InterventionRecord["finding_kind"] | SuppressionEntry["kind"];
@@ -114,7 +115,11 @@ export function runInterventions(options: InterventionOptions) {
   switch (action) {
     case "verify": {
       if (!options.rule) {throw new Error("Missing --rule");}
-      const proof = proveEnforcementRule({ targetDir: store.targetDir, ruleKind: options.rule });
+      const proof = proveEnforcementRule({
+        targetDir: store.targetDir,
+        ruleKind: options.rule,
+        trustConfig: options.trustConfig,
+      });
       return { ...save(recordInterventionProof(record, proof)), proof };
     }
     case "activate":
