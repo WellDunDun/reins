@@ -1,5 +1,6 @@
 import { deduplicateEpisodes } from "../traces/pruning";
 import type { TraceEpisode } from "../types";
+import { analyzeInterventionConfounding, evaluateAdherenceStatistics } from "./stats";
 import type { InterventionMeasurement, InterventionRecord } from "./store";
 
 export type { InterventionMeasurement } from "./store";
@@ -33,6 +34,7 @@ interface SignatureOptions {
   signature: string;
   findingKind: InterventionRecord["finding_kind"];
   skillName?: string;
+  onObservation?: (episode: TraceEpisode) => void;
   onViolation?: (episode: TraceEpisode) => void;
   sinceMs?: number;
   untilMs?: number;
@@ -110,6 +112,7 @@ export function measureSignatureAdherence(
     }
     const observation = observe(ep);
     if (!observation) {continue;}
+    options.onObservation?.(ep);
     if (observation.violations) {options.onViolation?.(ep);}
     for (const bucket of [total, group(harnesses, ep.harness), group(models, ep.model || "unknown")]) {
       bucket.sessions++;
@@ -131,27 +134,47 @@ function inScope(record: InterventionRecord, ep: TraceEpisode): boolean {
   return record.harnesses.length === 0 || record.harnesses.includes(ep.harness);
 }
 
-export function measureInterventionOutcome(
+interface MeasurementOptions {
+  minPostSessions?: number;
+  nowMs?: number;
+  allInterventions?: ReadonlyArray<InterventionRecord>;
+}
+
+function compareRates(before: Counts, after: Counts) {
+  return evaluateAdherenceStatistics({
+    baselineOpportunities: before.opportunities, baselineViolations: before.violations,
+    postOpportunities: after.opportunities, postViolations: after.violations,
+  });
+}
+
+function measureWindows(
   intervention: InterventionRecord,
   episodes: ReadonlyArray<TraceEpisode>,
-  options: { minPostSessions?: number; nowMs?: number } = {},
-): InterventionMeasurement {
+  options: MeasurementOptions,
+) {
   const now = options.nowMs ?? Date.now();
   const start = activationTime(intervention);
-  if (!Number.isFinite(start) || start > now) {
-    return { ...emptyCounts(), delta_rate: 0, verdict: "insufficient_evidence", measured_at: new Date(now).toISOString() };
-  }
-  const scoped = episodes.filter((ep) => inScope(intervention, ep));
+  const active = Number.isFinite(start) && start <= now;
+  const scoped = active ? episodes.filter((ep) => inScope(intervention, ep)) : [];
   const query = { signature: intervention.signature, findingKind: intervention.finding_kind };
   const before = intervention.baseline ?? measureSignatureAdherence(scoped, { ...query, untilMs: start });
-  const after = measureSignatureAdherence(scoped, { ...query, sinceMs: start, untilMs: now + 1 });
-  const delta = after.violation_rate - before.violation_rate;
+  const post: Array<TraceEpisode> = [];
+  const after = measureSignatureAdherence(scoped, {
+    ...query, sinceMs: start, untilMs: now + 1, onObservation: (ep) => post.push(ep),
+  });
+  const delta = active ? after.violation_rate - before.violation_rate : 0;
   let verdict: InterventionMeasurement["verdict"] = "insufficient_evidence";
   if (before.opportunities > 0 &&
     after.sessions >= (options.minPostSessions ?? 5) && after.opportunities >= 3) {
     verdict = delta < 0 ? "helped" : delta > 0 ? "regressed" : "neutral";
   }
-  return {
+  const statistics = compareRates(before, after);
+  // Session IDs are unique within a harness. Qualify them if two harnesses
+  // reuse an ID so a clean session cannot pull in a confounded namesake.
+  const sessions = new Set(post.map((ep) => ep.session_id)).size === post.length ? post :
+    post.map((ep) => ({ ...ep, session_id: ep.harness + ":" + ep.session_id }));
+  const confounding = analyzeInterventionConfounding(intervention, options.allInterventions ?? [], sessions);
+  const outcome: InterventionMeasurement = {
     opportunities: after.opportunities,
     violations: after.violations,
     sessions: after.sessions,
@@ -159,7 +182,36 @@ export function measureInterventionOutcome(
     delta_rate: delta,
     verdict,
     measured_at: new Date(now).toISOString(),
+    p_value: statistics.p_value,
+    test_used: statistics.test_used,
+    statistically_significant: statistics.statistically_significant,
+    statistical_verdict: statistics.statistical_verdict,
+    underpowered: statistics.underpowered,
+    confounded: confounding.confounded,
+    confounded_by: confounding.confounded_by
+      .filter((row) => row.overlap === "same_metric" && row.overlap_sessions > 0).map((row) => row.id),
+    clean_sessions: confounding.clean_session_ids.length,
   };
+  const details = { before, after, outcome, statistics, confounding };
+  if (confounding.confounded && confounding.clean_session_ids.length > 0) {
+    const clean = new Set(confounding.clean_session_ids);
+    const cleanAfter = measureSignatureAdherence(sessions.filter((ep) => clean.has(ep.session_id)), query);
+    return { ...details, clean_window_statistics: compareRates(before, cleanAfter) };
+  }
+  return details;
+}
+
+export function measureInterventionOutcome(
+  intervention: InterventionRecord, episodes: ReadonlyArray<TraceEpisode>, options: MeasurementOptions & { details: true },
+): ReturnType<typeof measureWindows>;
+export function measureInterventionOutcome(
+  intervention: InterventionRecord, episodes: ReadonlyArray<TraceEpisode>, options?: MeasurementOptions,
+): InterventionMeasurement;
+export function measureInterventionOutcome(
+  intervention: InterventionRecord, episodes: ReadonlyArray<TraceEpisode>, options: MeasurementOptions & { details?: boolean } = {},
+) {
+  const result = measureWindows(intervention, episodes, options);
+  return options.details ? result : result.outcome;
 }
 
 export function detectRetirementCandidates(

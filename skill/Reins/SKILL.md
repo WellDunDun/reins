@@ -75,6 +75,12 @@ reins mcp --path .
 reins init .
 ```
 
+## Drafting and attribution
+
+- Preview `reins propose . --candidates 2` for `AGENTS.md`, or specify `--target skill` or `--target lint_config` with a relative `--file`. Recurva keeps holdouts sealed. Inspect scrubbed calibration prompts before requesting permission to send. Only use `--execute --confirm-send` with approval. The local CLI may contact its provider and needs no separate Reins API key.
+- Drafts never apply edits. Reject preservation guard failures. Separately compare current, candidate and no instructions on sealed cases with the three-arm gate. Reject regressions and require executable proof for lint changes.
+- Read `statistics` and `confounding` from `reins interventions --action measure --id "$ID"`. Compare `clean_window_statistics` when available. Check the p-value, significance and confounding badge in `reins report` before attributing an improvement.
+
 ## Closed-Loop Verification Discipline
 
 1. **Never delete prose without proof:** Run `reins prove .` (or `reins_prove` MCP) and verify `proven: true` (violating fixture fails with the named diagnostic AND compliant fixture passes). Static capabilities in `reins_intelligence` alone are not proof.

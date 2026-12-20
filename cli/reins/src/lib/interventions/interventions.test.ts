@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInterventions } from "../commands/interventions";
 import { runDeepAnalysis } from "../traces/raven-deep";
 import { HARNESS_NAMES } from "../types";
 import type { HarnessName, TraceEpisode } from "../types";
@@ -121,6 +122,59 @@ describe("intervention lifecycle", () => {
     const options = { minPostSessions: 1, nowMs: start + 2 * dayMs };
     expect(measureInterventionOutcome(active, [episode(0), episode(1)], options).verdict).toBe("insufficient_evidence");
     expect(measureInterventionOutcome(active, [episode(0), episode(1), episode(2)], options).verdict).toBe("neutral");
+  });
+
+  test("measures significance and attributes only eligible sessions to overlapping interventions", () => {
+    const baseline = { sessions: 10, opportunities: 10, violations: 10, violation_rate: 1, measured_at: iso(-1) };
+    const active = activateIntervention(proposeIntervention(proposal, start), { baseline }, start);
+    const other = activateIntervention(proposeIntervention({ ...proposal, finding_id: "other" }, start), {}, start + 2 * dayMs);
+    const records = [active, other];
+    const episodes = [episode(-1), episode(0), episode(0), episode(1), episode(2), episode(3), episode(4),
+      { ...episode(5), tool_count: 0, commands_run: [] }, episode(7)];
+    const outcome = measureInterventionOutcome(active, episodes, { allInterventions: records, nowMs: start + 6 * dayMs });
+    expect(outcome).toMatchObject({
+      sessions: 5, verdict: "helped", test_used: "fisher_exact", statistically_significant: true,
+      statistical_verdict: "significant_improvement", confounded: true, confounded_by: [other.id], clean_sessions: 2,
+    });
+    expect(outcome.p_value).toBeCloseTo(1 / 3003, 8);
+
+    withStore((store) => {
+      saveInterventions(records, store);
+      for (const day of [0, 1, 2, 3, 4]) {
+        const meta = { sessionId: "session-" + day, cwd: store.targetDir, timestamp: iso(day) };
+        const lines = [
+          { ...meta, message: { role: "user", content: "Run the tests" } },
+          { ...meta, message: { role: "assistant", content: [{ type: "tool_use", id: "run", name: "Bash", input: { command: "bun test" } }] } },
+        ];
+        writeFileSync(join(store.targetDir, day + ".jsonl"), lines.map((row) => JSON.stringify(row)).join("\n"));
+      }
+      const measured = runInterventions({
+        ...store, path: store.targetDir, traceDir: store.targetDir, harness: "claude-code", action: "measure", scope: "repo", id: active.id,
+      });
+      expect(measured).toMatchObject({
+        statistics: { test_used: "fisher_exact", statistical_verdict: "significant_improvement", p_value: outcome.p_value },
+        confounding: { confounded: true, confounded_by: [{ id: other.id, overlap_sessions: 3 }] },
+        outcome: { confounded: true, confounded_by: [other.id], clean_sessions: 2, p_value: outcome.p_value },
+        clean_window_statistics: { post: { rate: 0 }, p_value: expect.closeTo(1 / 66, 8) },
+      });
+      expect(loadInterventions(store)[0].latest_measurement).toMatchObject({
+        test_used: "fisher_exact", statistical_verdict: "significant_improvement", p_value: outcome.p_value,
+        confounded: true, confounded_by: [other.id], clean_sessions: 2,
+      });
+    });
+  });
+
+  test("isolates clean sessions when different harnesses reuse an ID", () => {
+    const active = activateIntervention(proposeIntervention(proposal, start), {}, start);
+    const other = activateIntervention(proposeIntervention({ ...proposal, finding_id: "other" }, start), {}, start + dayMs);
+    const result = measureInterventionOutcome(active, [
+      episode(-1, true), episode(0), { ...episode(1, true, "pi"), session_id: "session-0" },
+    ], { details: true, allInterventions: [active, other], nowMs: start + dayMs });
+    expect(result).toMatchObject({
+      statistics: { post: { rate: 0.5 } },
+      confounding: { clean_session_ids: ["codex:session-0"], confounded_session_ids: ["pi:session-0"] },
+      clean_window_statistics: { post: { rate: 0 } },
+    });
   });
 
   test("only suggests retirement after ten clean eligible sessions spanning at least 30 days", () => {

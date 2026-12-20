@@ -257,10 +257,31 @@ describe("offline harness dashboard", () => {
     expect(html.split("<script>")[1]).toBe(renderVisualReportHtml(base).split("<script>")[1]);
   });
 
+  test("escapes ledger text and shows significance and confounding alongside the observed verdict", () => {
+    const record = measuredRecord();
+    const latest = record.latest_measurement;
+    if (!latest) {throw new Error("Missing measurement");}
+    const html = renderVisualReportHtml({ ...base, interventions: [
+      { ...record, title: malicious, latest_measurement: {
+        ...latest, p_value: 0.0031, statistical_verdict: "significant_improvement", confounded: true, confounded_by: [malicious],
+      } },
+      { ...record, latest_measurement: { ...latest, p_value: 0.00001, statistical_verdict: "significant_regression" } },
+      record,
+    ] });
+    expect(html).toContain(escaped);
+    expect(html).not.toContain("<img");
+    expect(html).toContain("p=0.003");
+    expect(html).toContain("p&lt;0.001");
+    expect(html).toContain('class="badge green">sig. improvement</span>');
+    expect(html).toContain('class="badge red">sig. regression</span>');
+    expect(html.match(/class="badge amber">confounded<\/span>/g)).toHaveLength(1);
+    expect(html.split("<script>")[1]).toBe(renderVisualReportHtml(base).split("<script>")[1]);
+  });
+
   test("reports the KPIs, harness counts, model rates, proof outcomes and ranked findings", () => {
     const html = renderVisualReportHtml(populated());
     for (const text of [
-      "v0.6.0", generatedAt, "Doctor Health", "1/3", "Rules Proven", "1/2", "Sessions Mined", "6 active harnesses",
+      "v0.7.0", generatedAt, "Doctor Health", "1/3", "Rules Proven", "1/2", "Sessions Mined", "6 active harnesses",
       "Friction Signals</h2><strong>6", "Skill Hygiene</h2><strong>7", "Sessions by Harness", "Model Shift",
       "gpt-5.4", "20 sessions", "telemetry_sparse", "width:45%", "width:15%", "width:5%",
       "Use a hook", "no-var", "oxlint.config.ts", "PROVEN", "UNPROVEN", "<td>1</td><td>0</td>",

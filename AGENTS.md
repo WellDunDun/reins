@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`reins` is an evidence-driven harness engineering CLI for coding agents (`doctor`, `traces`, `report`, `fix`, `recall`, `prove`, `interventions`, `replay`, `mcp`, `init`).
+`reins` is an evidence-driven harness engineering CLI for coding agents (`doctor`, `traces`, `report`, `fix`, `recall`, `prove`, `propose`, `interventions`, `replay`, `mcp`, `init`).
 
 ## Product Split
 
@@ -18,6 +18,8 @@
 - Rule proof: `cd cli/reins && bun src/index.ts prove ../..` or use `reins_prove` with a trusted MCP root.
 - Track findings with `reins interventions --action list`. Keep private ledgers and case files out of version control.
 - Use `reins replay extract .` then `reins replay run .` to check regressions. Preview scrubbed turns locally with `reins traces . --deep --dry-run --full-preview`.
+- Preview `reins propose .` offline. Keep Recurva holdouts sealed. Local CLI drafting needs no Reins API key and requires both `--execute --confirm-send`. Review the preservation guard and separately check the three-arm gate (current, candidate, no instructions) before promotion.
+- Check `reins interventions --action measure --id "$ID"` for significance, confounding and clean-window statistics. Inspect the p-value and attribution warning in `reins report` before crediting any change.
 
 ## Architecture & Invariants
 
