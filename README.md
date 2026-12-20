@@ -124,7 +124,7 @@ npx reins-cli@latest interventions --action suppress --kind unused-skill --targe
 npx reins-cli@latest replay extract .
 npx reins-cli@latest replay run . --baseline-config old.json --candidate-config oxlint.config.ts
 npx reins-cli@latest replay export-harbor .
-npx reins-cli@latest replay ab . --baseline AGENTS.md --candidate .reins/AGENTS.candidate.md --target AGENTS.md --agent claude-code
+npx reins-cli@latest replay ab . --baseline AGENTS.md --candidate .reins/AGENTS.candidate.md --target AGENTS.md --agent claude-code --execute
 
 # Preview & apply proof-gated autofixes (proves lint rules before deleting prose, records interventions, optional --pr)
 npx reins-cli@latest fix .

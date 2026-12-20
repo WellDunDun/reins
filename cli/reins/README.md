@@ -18,7 +18,7 @@ npx reins-cli@latest interventions --action propose --path .  # Track versioned 
 npx reins-cli@latest replay extract .                 # Extract scrubbed offline regression cases across 6 harnesses
 npx reins-cli@latest replay run . --baseline-config old.json --candidate-config new.json
 npx reins-cli@latest replay export-harbor .           # Export scrubbed Harbor 0.30+ (schema 1.4) sandbox tasks
-npx reins-cli@latest replay ab . --baseline AGENTS.md --candidate candidate.md --target AGENTS.md --agent codex
+npx reins-cli@latest replay ab . --baseline AGENTS.md --candidate candidate.md --target AGENTS.md --agent codex --execute
 npx reins-cli@latest recall "Cannot find module"      # Sub-50ms local BM25 recall (21-day half-life)
 npx reins-cli@latest report . --open                  # Project-specific offline HTML dashboard (~/.reins/reports/<project>.html)
 npx reins-cli@latest report --all --open              # Machine-wide general HTML dashboard (~/.reins/reports/all.html)
@@ -35,7 +35,7 @@ npx reins-cli@latest traces . --deep --allow-external          # Run LangChain R
 
 Reports `alignment_alerts` only when a head clears its CV-calibrated threshold (`0.45` deceptive completion, `0.25` unauthorized action) and its cited span matches exact local offsets.
 
-## MCP Server (5 Lean Tools)
+## MCP Server (6 Lean Tools)
 
 Add to Claude Code, Codex, Cursor, OpenCode, Antigravity, or Pi:
 

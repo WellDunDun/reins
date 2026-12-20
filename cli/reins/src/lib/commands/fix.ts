@@ -289,14 +289,27 @@ interface ProseEdit {
   line: string;
   kind: ProofRuleKind;
   config?: string;
+  syncedAdapter?: string;
+}
+
+function syncedRegularAdapter(root: string, path: string, content: string): string | undefined {
+  if (path !== "AGENTS.md") {return undefined;}
+  const adapter = "CLAUDE.md";
+  const file = local(root, adapter);
+  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) {return undefined;}
+  return readFileSync(file, "utf8") === content ? adapter : undefined;
 }
 
 function applyProse(ctx: Context, edit: ProseEdit): EnforcementProofResult {
   const { root } = ctx;
-  const { config, path, index, line, kind } = edit;
+  const { config, path, index, line, kind, syncedAdapter } = edit;
   const before = readFileSync(writable(root, path), "utf8");
   const lines = before.split(/(?<=\n)/);
   if (lines[index]?.replace(/\n$/, "") !== line) {throw new Error(`Instruction changed since inspection: ${path}`);}
+  if (syncedAdapter && (!lstatSync(writable(root, syncedAdapter), { throwIfNoEntry: false })?.isFile() ||
+    readFileSync(writable(root, syncedAdapter), "utf8") !== before)) {
+    throw new Error(`Synchronized adapter changed since inspection: ${syncedAdapter}`);
+  }
   const original = config && readFileSync(writable(root, config), "utf8");
   let updated: string | undefined;
   let complete = false;
@@ -320,7 +333,16 @@ function applyProse(ctx: Context, edit: ProseEdit): EnforcementProofResult {
     }
     if (readFileSync(writable(root, path), "utf8") !== before) {throw new Error("Instructions changed during proof");}
     lines.splice(index, 1);
-    replaceText(root, path, lines.join(""));
+    const nextText = lines.join("");
+    replaceText(root, path, nextText);
+    if (syncedAdapter) {
+      try {
+        replaceText(root, syncedAdapter, nextText);
+      } catch (error) {
+        replaceText(root, path, before);
+        throw error;
+      }
+    }
     complete = true;
     return proof;
   } finally {
@@ -345,7 +367,9 @@ function planProse(ctx: Context, check: HarnessCheck, enforcement: RepoEnforceme
     review("Review nested, scoped, or adapter instructions manually");
     return;
   }
-  const line = readFileSync(local(root, path), "utf8").split("\n")[index] ?? "";
+  const content = readFileSync(local(root, path), "utf8");
+  const line = content.split("\n")[index] ?? "";
+  const syncedAdapter = syncedRegularAdapter(root, path, content);
   const kind = standaloneRule(line);
   if (!kind) {
     review("No exact standalone rule with a matching proof fixture");
@@ -378,12 +402,13 @@ function planProse(ctx: Context, check: HarnessCheck, enforcement: RepoEnforceme
       return;
     }
   }
+  const filesTouched = [...(config ? [config] : []), path, ...(syncedAdapter ? [syncedAdapter] : [])];
   const fix: Fix = {
     kind: "prose-to-lint", rule_kind: kind, code: check.code, path: location,
     description: `${config ? "Enable and prove" : "Prove"} ${kind} before removing prose`,
-    files_touched: config ? [config, path] : [path],
+    files_touched: filesTouched,
   };
-  ctx.plans.push({ fix, apply: () => applyProse(ctx, { path, index, line, kind, config }) });
+  ctx.plans.push({ fix, apply: () => applyProse(ctx, { path, index, line, kind, config, syncedAdapter }) });
 }
 
 function traceSuggestions(ctx: Context, suppressionsPath: string): void {
@@ -416,7 +441,13 @@ function run(command: CommandRunner, root: string, args: Array<string>): string 
 }
 
 function cleanPublishableFiles(ctx: Context, git: CommandRunner): Set<string> {
-  const dependencies = inspectRepoEnforcement(ctx.root).sources.filter((s) => s.enforcer !== "hook").map((s) => s.path);
+  const adapterTargets = ctx.plans
+    .filter(({ fix }) => fix.kind === "claude-symlink" && fix.code !== "instructions.adapter-only")
+    .map(({ fix }) => join(dirname(fix.path), "AGENTS.md"));
+  const dependencies = [
+    ...inspectRepoEnforcement(ctx.root).sources.filter((s) => s.enforcer !== "hook").map((s) => s.path),
+    ...adapterTargets,
+  ];
   const touched = new Set(ctx.plans.flatMap(({ fix }) => fix.files_touched));
   const names = [...new Set([...touched, ...dependencies])]
     .filter((name) => !name.split(sep).includes(".reins"));
@@ -446,7 +477,11 @@ function createPr(ctx: Context, git: CommandRunner, tracked: Set<string>): void 
   do {
     previousSize = tracked.size;
     for (const fix of report.applied_fixes) {
+      const adapterTarget = fix.kind === "claude-symlink" && fix.code !== "instructions.adapter-only"
+        ? join(dirname(fix.path), "AGENTS.md")
+        : undefined;
       if ((fix.proof?.config_path && !tracked.has(fix.proof.config_path)) ||
+          (adapterTarget && !tracked.has(adapterTarget)) ||
           fix.files_touched.some((name) => !tracked.has(name))) {
         for (const name of fix.files_touched) {tracked.delete(name);}
       }

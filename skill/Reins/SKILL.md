@@ -60,8 +60,8 @@ reins fix . --apply
 # Extract scrubbed regression cases, compare linter configs, or export/run Harbor A/B sandboxes
 reins replay extract .
 reins replay run . --baseline-config old.json --candidate-config new.json
-reins replay export-harbor . --no-snapshot
-reins replay ab . --baseline AGENTS.md --candidate .reins/AGENTS.candidate.md --target AGENTS.md --agent codex
+reins replay export-harbor .
+reins replay ab . --baseline AGENTS.md --candidate .reins/AGENTS.candidate.md --target AGENTS.md --agent codex --execute
 
 # Opt-in Raven-1 semantic audit (preview every scrubbed turn first!)
 reins traces . --deep --dry-run --full-preview

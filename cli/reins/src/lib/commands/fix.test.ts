@@ -291,6 +291,34 @@ test("preserves prose when a rule has scoped overrides or lives in a nested AGEN
   expect(read(nestedPath, "packages/app/AGENTS.md")).toBe("- Never use var.\n");
 });
 
+test("keeps identical regular CLAUDE.md synchronized and blocks PRs when AGENTS.md is untracked", () => {
+  const syncedPath = repo({
+    [agents]: instructions,
+    [claude]: instructions,
+    [lint]: '{"rules":{"no-var":"error"}}',
+  });
+  installOxlint(syncedPath);
+  const synced = runFix({ path: syncedPath, apply: true });
+  const proseFix = synced.applied_fixes.find((f) => f.kind === "prose-to-lint");
+  expect(proseFix?.files_touched).toEqual([agents, claude]);
+  expect(read(syncedPath, agents)).toBe("# Project\n- Keep this.\n");
+  expect(read(syncedPath, claude)).toBe("# Project\n- Keep this.\n");
+
+  const untrackedPath = repo({ [agents]: "# Project\n- Keep this.\n" });
+  const prResult = runFix({
+    path: untrackedPath,
+    apply: true,
+    createPr: true,
+    recordInterventions: false,
+    gitRunner([command]) {
+      if (command === "ls-files" || command === "diff") {return { status: 0, stdout: "" };}
+      throw new Error("Unexpected publish");
+    },
+  });
+  expect(prResult.pr_excluded_files).toEqual([claude]);
+  expect(prResult.pr_url).toBeUndefined();
+});
+
 test("plans supported Biome rules and rolls back unsuccessful probes without changing existing settings", () => {
   const original = '{"linter":{"rules":{"recommended":false}}}';
   const prose = "Never use `any`\nPrefer const over let\nNo unused variables\n";
