@@ -53,9 +53,15 @@ reins interventions --path . --action activate --id "$ID" --ref "$REF" --rollbac
 reins interventions --path . --action measure --id "$ID"
 reins interventions --path . --action suppress --kind unused-skill --target demo --reason "Seasonal"
 
-# Extract scrubbed regression cases & differentially compare linter configs
+# Proof-gated autofixer (dry-run by default; --apply records interventions; --pr opens a fix PR)
+reins fix .
+reins fix . --apply
+
+# Extract scrubbed regression cases, compare linter configs, or export/run Harbor A/B sandboxes
 reins replay extract .
 reins replay run . --baseline-config old.json --candidate-config new.json
+reins replay export-harbor .
+reins replay ab . --baseline AGENTS.md --candidate .reins/AGENTS.candidate.md --target AGENTS.md --agent codex --execute
 
 # Opt-in Raven-1 semantic audit (preview every scrubbed turn first!)
 reins traces . --deep --dry-run --full-preview

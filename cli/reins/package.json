@@ -1,6 +1,6 @@
 {
   "name": "reins-cli",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Evidence-driven harness engineering CLI — prose-to-lint auditing, lean AGENTS.md checks, hooks, and trace-mined fixes from Claude Code, Codex, Cursor, OpenCode, Antigravity & Pi",
   "type": "module",
   "license": "MIT",

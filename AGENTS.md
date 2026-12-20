@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`reins` is an evidence-driven harness engineering CLI for coding agents (`doctor`, `traces`, `report`, `recall`, `prove`, `interventions`, `replay`, `mcp`, `init`).
+`reins` is an evidence-driven harness engineering CLI for coding agents (`doctor`, `traces`, `report`, `fix`, `recall`, `prove`, `interventions`, `replay`, `mcp`, `init`).
 
 ## Product Split
 

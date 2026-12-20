@@ -907,7 +907,7 @@ export function renderVisualReportHtml(data: VisualReportInput): string {
 <style>${styles}</style></head><body><main>
 <header class="topbar"><div class="brand"><svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true">
 <path d="M10 23V9h8.5a4.75 4.75 0 0 1 0 9.5H15l7 4.5M10 13.75h8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-Reins <small>v0.5.0</small></div><button id="theme" class="ghost" type="button"><svg class="theme-icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg><span id="theme-label" class="theme-text">Theme</span></button></header>
+Reins <small>v0.6.0</small></div><button id="theme" class="ghost" type="button"><svg class="theme-icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg><span id="theme-label" class="theme-text">Theme</span></button></header>
 <div class="hero"><div class="enter"><div class="eyebrow">Harness health ${badge(data.scope, "gray")}</div><h1>${escapeHtml(project)}</h1></div>
 <p class="generated enter">Generated <time datetime="${escapeAttr(data.generatedAt)}">${escapeHtml(displayTime(data.generatedAt))}</time></p></div>
 ${verdict(data)}
