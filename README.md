@@ -1,7 +1,8 @@
 # reins
 
 [![npm version](https://img.shields.io/npm/v/reins-cli.svg)](https://www.npmjs.com/package/reins-cli)
-[![CI](https://img.shields.io/github/actions/workflow/status/WellDunDun/reins/ci.yml?branch=master&label=CI)](https://github.com/WellDunDun/reins/actions)
+[![CI](https://img.shields.io/github/actions/workflow/status/WellDunDun/reins/ci.yml?branch=master&label=CI)](https://github.com/WellDunDun/reins/actions/workflows/ci.yml)
+[![Reins Prove](https://img.shields.io/github/actions/workflow/status/WellDunDun/reins/reins.yml?branch=master&label=reins%20prove)](https://github.com/WellDunDun/reins/actions/workflows/reins.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Effect 4](https://img.shields.io/badge/Effect-4-blue.svg)](https://www.npmjs.com/package/reins-cli)
 
@@ -95,6 +96,8 @@ Reins inspects active rules in **Oxlint** (including `@cloudflare/oxlint-config`
 npx reins-cli@latest prove .
 npx reins-cli@latest prove . --rule no-explicit-any
 ```
+
+Add a live **`reins prove`** badge to your own repo by running `npx reins-cli@latest doctor . --no-traces` and `npx reins-cli@latest prove .` in a GitHub Actions workflow (see [.github/workflows/reins.yml](.github/workflows/reins.yml)).
 
 ### 3. Track interventions, measure impact & replay regressions
 

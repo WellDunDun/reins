@@ -13,6 +13,10 @@ const REGEX_TIMEOUT_MS = 50;
 
 
 const LINTER_FILES = [
+  "oxlint.config.ts",
+  "oxlint.config.mjs",
+  ".oxlintrc.json",
+  "oxlint.json",
   "biome.json",
   "biome.jsonc",
   ".eslintrc.json",
@@ -20,8 +24,6 @@ const LINTER_FILES = [
   "eslint.config.js",
   "eslint.config.mjs",
   "eslint.config.ts",
-  ".oxlintrc.json",
-  "oxlint.json",
   "ruff.toml",
   ".ruff.toml",
 ];
