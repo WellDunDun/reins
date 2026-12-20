@@ -241,42 +241,60 @@ function sameMetric(a: AttributionRecord, b: AttributionRecord): boolean {
   return Boolean((kindA && kindA === kindB) || (ruleA && ruleA === ruleB) || (sigA && sigA === sigB));
 }
 
-// One ledger represents one repo. Only same-metric overlaps exclude sessions.
+function harnessesOverlap(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+  if (!a.length || !b.length) {return true;}
+  return a.some((harness) => b.includes(harness));
+}
+
+function coversSession(
+  record: AttributionRecord,
+  target: AttributionRecord,
+  sessionHarness: TraceEpisode["harness"] | undefined,
+): boolean {
+  if (!record.harnesses.length) {return true;}
+  if (sessionHarness !== undefined) {return record.harnesses.includes(sessionHarness);}
+  return harnessesOverlap(record.harnesses, target.harnesses);
+}
+
+// One ledger represents one repo. Only same-metric overlaps covering the same harness exclude sessions.
 export function analyzeInterventionConfounding(
   target: AttributionRecord,
   allRecords: ReadonlyArray<AttributionRecord>,
-  postSessionTimestamps: ReadonlyArray<Pick<TraceEpisode, "session_id" | "timestamp">>,
+  postSessionTimestamps: ReadonlyArray<Pick<TraceEpisode, "session_id" | "timestamp"> & { harness?: TraceEpisode["harness"] }>,
 ): InterventionConfounding {
   const window = activeWindow(target);
   const overlaps: Array<ConfoundingIntervention> = [];
-  const competing: Array<{ start: number; end: number }> = [];
+  const competing: Array<{ start: number; end: number; record: AttributionRecord }> = [];
   const clean: Array<string> = [];
   const confounded: Array<string> = [];
   if (window) {
-    const eligibleSessions: Array<{ id: string; time: number }> = [];
+    const eligibleSessions: Array<{ id: string; time: number; harness?: TraceEpisode["harness"] }> = [];
     for (const session of postSessionTimestamps) {
       const time = Date.parse(session.timestamp);
-      if (time >= window.start && time < window.end) {
-        eligibleSessions.push({ id: session.session_id, time });
+      if (time >= window.start && time < window.end &&
+        (!target.harnesses.length || !session.harness || target.harnesses.includes(session.harness))) {
+        eligibleSessions.push({ id: session.session_id, time, harness: session.harness });
       }
     }
     for (const record of allRecords) {
       if (record.id === target.id) {continue;}
       const other = activeWindow(record);
       if (!other || other.end <= window.start || other.start >= window.end) {continue;}
+      if (!harnessesOverlap(target.harnesses, record.harnesses)) {continue;}
       const matches = sameMetric(target, record);
       const overlapSessions = eligibleSessions.filter(
-        (session) => session.time >= other.start && session.time < other.end,
+        (session) => session.time >= other.start && session.time < other.end && coversSession(record, target, session.harness),
       ).length;
       overlaps.push({
         id: record.id,
         overlap: matches ? "same_metric" : "same_repo",
         overlap_sessions: overlapSessions,
       });
-      if (matches) {competing.push(other);}
+      if (matches) {competing.push({ ...other, record });}
     }
     for (const session of eligibleSessions) {
-      const blocked = competing.some(({ start, end }) => session.time >= start && session.time < end);
+      const blocked = competing.some(({ start, end, record }) =>
+        session.time >= start && session.time < end && coversSession(record, target, session.harness));
       if (blocked) {confounded.push(session.id);} else {clean.push(session.id);}
     }
   }

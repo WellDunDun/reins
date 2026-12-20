@@ -162,6 +162,37 @@ describe("sealed reflective drafting", () => {
       expect(plan.candidates[0].preservation_failure).toBeNull();
     }
   });
+
+  test("scrubs fenced examples and relative paths outbound while restoring them in drafts", async () => {
+    const originalContent = [
+      "# Guide",
+      "Check cli/reins/src/index.ts before releasing.",
+      "```bash",
+      "bun test cli/reins/src/",
+      "```",
+    ].join("\n");
+    const calls: Array<LlmPayload> = [];
+    const transport: LlmTransport = {
+      send(payload) {
+        calls.push(payload);
+        const start = payload.user.indexOf("Original file:\n") + "Original file:\n".length;
+        const edited = payload.user.slice(start).replace("# Guide", "# Release Guide");
+        return Promise.resolve(response(edited));
+      },
+    };
+    const plan = await draftReflectiveCandidates({
+      ...request, target: "agents_md", originalContent, execute: true, confirmSend: true, transport,
+    });
+    expect(calls[0].user).toContain("REINS_FENCED_BLOCK_1");
+    expect(calls[0].user).not.toContain("bun test cli/reins/src/");
+    expect(plan.candidates[0].preservation_failure).toBeNull();
+    expect(plan.candidates[0].proposed_content).toBe(originalContent.replace("# Guide", "# Release Guide"));
+    expect(checkSurfacePreservation({
+      surface: "agents_md",
+      originalContent,
+      proposedContent: "# Release Guide\n[CODE_BLOCK_OMITTED]",
+    })).toEqual({ ok: false, failure: { code: "quoted_phrase_removed" } });
+  });
 });
 
 describe("preservation and selection", () => {
@@ -230,8 +261,8 @@ describe("preservation and selection", () => {
 });
 
 describe("three-arm release gate", () => {
-  const gain = { id: "gain", accepted: false, candidate: true };
-  const tie = { id: "tie", accepted: true, candidate: true };
+  const gain = { id: "gain", accepted: false, candidate: true, no_instruction: false };
+  const tie = { id: "tie", accepted: true, candidate: true, no_instruction: false };
   const base: ThreeArmInput = { target: "skill", holdout: [gain, tie], holdout_sealed: true, preservation_failure: null,
     accepted_chars: 100, candidate_chars: 105 };
   test("promotes outcome lift or meaningful savings at parity", () => {
@@ -255,9 +286,14 @@ describe("three-arm release gate", () => {
     const holdout = [{ ...gain, no_instruction: true }, { id: "miss", accepted: false, candidate: false, no_instruction: true }];
     expect(evaluateThreeArmGate({ ...base, holdout }).decision).toBe("retire_instead");
   });
-  test("requires sealed, complete and unique cases and trusted controls", () => {
+  test("requires sealed, complete, three-arm and unique cases and trusted controls", () => {
+    const missingThirdArm = evaluateThreeArmGate({
+      ...base,
+      holdout: [{ id: "gain", accepted: false, candidate: true }],
+    });
+    expect(missingThirdArm).toMatchObject({ decision: "inconclusive", blockers: ["missing_no_instruction_arm"] });
     for (const input of [{ holdout: [] }, { holdout: [gain, gain] }, { holdout_sealed: false },
-      { holdout: [gain, { ...tie, no_instruction: false }] }, { controls: [] }]) {
+      { holdout: [{ id: "gain", accepted: false, candidate: true }, tie] }, { controls: [] }]) {
       expect(evaluateThreeArmGate({ ...base, ...input }).decision).toBe("inconclusive");
     }
   });

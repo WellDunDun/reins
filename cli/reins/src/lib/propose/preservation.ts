@@ -62,6 +62,9 @@ const steps = (text: string) => text.match(/^\s*\d+[a-z]?[.)]\s+/gim)?.length ??
 function checkText(surface: PreservationSurface, original: string, proposed: string): PreservationFailure | undefined {
   const before = steps(original);
   if (before >= 2 && steps(proposed) < Math.ceil(before / 2)) {return "numbered_procedure_removed";}
+  if (proposed.includes("[CODE_BLOCK_OMITTED]") && !original.includes("[CODE_BLOCK_OMITTED]")) {
+    return "quoted_phrase_removed";
+  }
   const size = words(original).length;
   const remaining = words(proposed).length;
   if (!proposed.trim() || (size >= 40 && remaining < size * 0.55) || (size >= 5 && remaining < 2)) {

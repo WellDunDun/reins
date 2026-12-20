@@ -138,6 +138,48 @@ function scrubMessage(message: string, paths: Map<string, string>): string {
   return lines.replaceAll(/\s+/g, " ").trim() === clean ? lines : clean;
 }
 
+const fencedBlockRe = /^([ \t]*```[^\n]*\r?\n[\s\S]*?\r?\n[ \t]*```[ \t]*)$/gm;
+
+export interface ScrubRestoration {
+  scrubbed: string;
+  restore: (draft: string) => string;
+}
+
+// Replace safe fenced blocks in the editable file with opaque tokens so outbound
+// prompts stay scrubbed while untouched examples are restored in returned drafts.
+export function prepareEditableSource(source: string): ScrubRestoration {
+  const blocks = new Map<string, string>();
+  const tokenized = source.replaceAll(fencedBlockRe, (block) => {
+    // Only preserve blocks that do not contain secrets or PII.
+    const cleanBlock = scrubText(block);
+    if (cleanBlock.includes("[REDACTED") || cleanBlock.includes("[SECRET")) {return block;}
+    const token = `REINS_FENCED_BLOCK_${blocks.size + 1}`;
+    blocks.set(token, block);
+    return token;
+  });
+  const paths = new Map<string, string>();
+  const scrubbed = scrubMessage(tokenized, paths);
+  const reversiblePaths: Array<[string, string]> = [];
+  for (const [original, alias] of paths) {
+    if (!original.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(original)) {
+      reversiblePaths.push([alias, original]);
+    }
+  }
+  return {
+    scrubbed,
+    restore(draft: string): string {
+      let restored = draft;
+      for (const [alias, original] of reversiblePaths) {
+        restored = restored.replaceAll(alias, original);
+      }
+      for (const [token, block] of blocks) {
+        restored = restored.replaceAll(token, block);
+      }
+      return restored;
+    },
+  };
+}
+
 export function previewLlmPrompt(system: string, user: string): LlmPayload {
   const paths = new Map<string, string>();
   const cleanSystem = scrubMessage(system, paths);

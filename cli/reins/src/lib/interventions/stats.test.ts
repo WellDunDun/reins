@@ -228,4 +228,35 @@ describe("clean attribution windows", () => {
       confounded_session_ids: [],
     });
   });
+
+  test("respects harness scopes when attributing overlapping interventions", () => {
+    const codexTarget = active("codex-rule", 3, { harnesses: ["codex"] });
+    const claudeCompetitor = active("claude-rule", 4, { harnesses: ["claude-code"] });
+    const disjoint = analyzeInterventionConfounding(
+      codexTarget,
+      [codexTarget, claudeCompetitor],
+      [{ ...session(4), harness: "codex" }],
+    );
+    expect(disjoint).toMatchObject({
+      confounded: false,
+      confounded_by: [],
+      clean_session_ids: ["s4"],
+      confounded_session_ids: [],
+    });
+
+    const mixed = analyzeInterventionConfounding(
+      target,
+      [target, claudeCompetitor],
+      [
+        { ...session(4), session_id: "s-codex", harness: "codex" },
+        { ...session(5), session_id: "s-claude", harness: "claude-code" },
+      ],
+    );
+    expect(mixed).toMatchObject({
+      confounded: true,
+      confounded_by: [{ id: claudeCompetitor.id, overlap: "same_metric", overlap_sessions: 1 }],
+      clean_session_ids: ["s-codex"],
+      confounded_session_ids: ["s-claude"],
+    });
+  });
 });
