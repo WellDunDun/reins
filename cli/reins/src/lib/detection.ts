@@ -1,8 +1,10 @@
+import { asRecord, parseJsonRecord } from "./schemas";
+import type { JsonObject } from "./schemas";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { findFiles } from "./filesystem";
 
-export function scanWorkflowsForEnforcement(workflowDir: string): string[] {
+export function scanWorkflowsForEnforcement(workflowDir: string): Array<string> {
   const steps: Set<string> = new Set();
   const keywordPatterns: Array<{ step: string; pattern: RegExp }> = [
     { step: "lint", pattern: /\b(lint|eslint|biome\s+check)\b/ },
@@ -16,9 +18,9 @@ export function scanWorkflowsForEnforcement(workflowDir: string): string[] {
   try {
     const files = readdirSync(workflowDir).filter((f) => f.endsWith(".yml") || f.endsWith(".yaml"));
     for (const file of files) {
-      const content = readFileSync(join(workflowDir, file), "utf-8").toLowerCase();
+      const content = readFileSync(join(workflowDir, file), "utf8").toLowerCase();
       for (const { step, pattern } of keywordPatterns) {
-        if (pattern.test(content)) steps.add(step);
+        if (pattern.test(content)) {steps.add(step);}
       }
     }
   } catch {
@@ -27,19 +29,21 @@ export function scanWorkflowsForEnforcement(workflowDir: string): string[] {
   return [...steps];
 }
 
-export function detectMonorepoWorkspaces(pkgJsonPath: string): string[] {
+export function detectMonorepoWorkspaces(pkgJsonPath: string): Array<string> {
   try {
-    const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf-8"));
-    const workspaces = pkg.workspaces?.packages || pkg.workspaces;
-    if (Array.isArray(workspaces)) return workspaces;
-  } catch {}
+    const pkg = parseJsonRecord(readFileSync(pkgJsonPath, "utf8"));
+    const workspaces = asRecord(pkg?.workspaces)?.packages ?? pkg?.workspaces;
+    if (Array.isArray(workspaces)) {return workspaces.filter((item): item is string => typeof item === "string");}
+  } catch {
+    // Ignore unreadable manifests.
+  }
   return [];
 }
 
-function isCliPackage(pkg: Record<string, unknown>): boolean {
+function isCliPackage(pkg: JsonObject): boolean {
   const hasBin =
     typeof pkg.bin === "string" ||
-    (typeof pkg.bin === "object" && pkg.bin !== null && Object.keys(pkg.bin as Record<string, unknown>).length > 0);
+    (typeof pkg.bin === "object" && pkg.bin !== null && Object.keys(pkg.bin).length > 0);
   const hasCliName = typeof pkg.name === "string" && /(^|[-_])cli($|[-_])/.test(pkg.name);
   const hasCliKeywords =
     Array.isArray(pkg.keywords) &&
@@ -50,8 +54,8 @@ function isCliPackage(pkg: Record<string, unknown>): boolean {
 export function detectCliProject(targetDir: string, rootPkgJsonPath: string): boolean {
   if (existsSync(rootPkgJsonPath)) {
     try {
-      const rootPkg = JSON.parse(readFileSync(rootPkgJsonPath, "utf-8"));
-      if (isCliPackage(rootPkg)) return true;
+      const rootPkg = parseJsonRecord(readFileSync(rootPkgJsonPath, "utf8")) ?? {};
+      if (isCliPackage(rootPkg)) {return true;}
     } catch {
       // ignore parse errors
     }
@@ -62,8 +66,8 @@ export function detectCliProject(targetDir: string, rootPkgJsonPath: string): bo
   );
   for (const pkgPath of pkgJsonFiles) {
     try {
-      const pkg = JSON.parse(readFileSync(pkgPath, "utf-8"));
-      if (isCliPackage(pkg)) return true;
+      const pkg = parseJsonRecord(readFileSync(pkgPath, "utf8")) ?? {};
+      if (isCliPackage(pkg)) {return true;}
     } catch {
       // ignore parse errors
     }
@@ -71,27 +75,27 @@ export function detectCliProject(targetDir: string, rootPkgJsonPath: string): bo
   return false;
 }
 
-function detectReadmeSignals(targetDir: string): string[] {
+function detectReadmeSignals(targetDir: string): Array<string> {
   const readmePath = join(targetDir, "README.md");
-  if (!existsSync(readmePath)) return [];
+  if (!existsSync(readmePath)) {return [];}
 
   try {
-    const readmeContent = readFileSync(readmePath, "utf-8");
+    const readmeContent = readFileSync(readmePath, "utf8");
     return /\bdoctor\b|\bhealth check\b/i.test(readmeContent) ? ["doctor docs"] : [];
   } catch {
     return [];
   }
 }
 
-function detectWorkflowSignals(targetDir: string): string[] {
+function detectWorkflowSignals(targetDir: string): Array<string> {
   const workflowDir = join(targetDir, ".github", "workflows");
-  if (!existsSync(workflowDir)) return [];
+  if (!existsSync(workflowDir)) {return [];}
 
   try {
     const files = readdirSync(workflowDir).filter((f) => f.endsWith(".yml") || f.endsWith(".yaml"));
     for (const file of files) {
-      const workflowContent = readFileSync(join(workflowDir, file), "utf-8");
-      if (/\baudit\b|\bdoctor\b/i.test(workflowContent)) return ["ci diagnostic checks"];
+      const workflowContent = readFileSync(join(workflowDir, file), "utf8");
+      if (/\baudit\b|\bdoctor\b/i.test(workflowContent)) {return ["ci diagnostic checks"];}
     }
   } catch {
     return [];
@@ -100,11 +104,11 @@ function detectWorkflowSignals(targetDir: string): string[] {
   return [];
 }
 
-function detectSourceSignals(targetDir: string): string[] {
+function detectSourceSignals(targetDir: string): Array<string> {
   const sourceFiles = findFiles(targetDir, /^index\.(ts|js|mjs|cjs)$/, 5).filter((f) => !f.includes("node_modules"));
   for (const file of sourceFiles) {
     try {
-      const sourceContent = readFileSync(file, "utf-8");
+      const sourceContent = readFileSync(file, "utf8");
       if (/function\s+doctor\s*\(|--help|Unknown command|printHelp/i.test(sourceContent)) {
         return ["cli diagnostic command surface"];
       }
@@ -116,14 +120,14 @@ function detectSourceSignals(targetDir: string): string[] {
   return [];
 }
 
-function detectTestSignals(targetDir: string): string[] {
+function detectTestSignals(targetDir: string): Array<string> {
   const testFiles = findFiles(targetDir, /\.(test|spec)\.(ts|js|mjs|cjs)$/, 5).filter(
     (f) => !f.includes("node_modules"),
   );
   for (const file of testFiles) {
     try {
-      const testContent = readFileSync(file, "utf-8");
-      if (/--help|Unknown command|doctor/i.test(testContent)) return ["cli diagnostic tests"];
+      const testContent = readFileSync(file, "utf8");
+      if (/--help|Unknown command|doctor/i.test(testContent)) {return ["cli diagnostic tests"];}
     } catch {
       // ignore read errors
     }
@@ -134,13 +138,13 @@ function detectTestSignals(targetDir: string): string[] {
 
 export function checkWorkflowConfigForPattern(targetDir: string, pattern: RegExp): boolean {
   const workflowFiles = ["WORKFLOW.md", join(".codex", "WORKFLOW.md"), "workflow.yml"];
-  const safePattern = new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ""));
+  const safePattern = new RegExp(pattern.source, pattern.flags.replaceAll(/[gy]/g, ""));
   for (const file of workflowFiles) {
     const filePath = join(targetDir, file);
-    if (!existsSync(filePath)) continue;
+    if (!existsSync(filePath)) {continue;}
     try {
-      const content = readFileSync(filePath, "utf-8");
-      if (safePattern.test(content)) return true;
+      const content = readFileSync(filePath, "utf8");
+      if (safePattern.test(content)) {return true;}
     } catch {
       // ignore read errors
     }
@@ -149,12 +153,12 @@ export function checkWorkflowConfigForPattern(targetDir: string, pattern: RegExp
 }
 
 export function checkWorkflowsForMergeProtection(workflowDir: string): boolean {
-  if (!existsSync(workflowDir)) return false;
+  if (!existsSync(workflowDir)) {return false;}
   try {
     const files = readdirSync(workflowDir).filter((f) => f.endsWith(".yml") || f.endsWith(".yaml"));
     for (const file of files) {
-      const content = readFileSync(join(workflowDir, file), "utf-8");
-      if (/required.*review|require.*approval|branch.*protect/i.test(content)) return true;
+      const content = readFileSync(join(workflowDir, file), "utf8");
+      if (/required.*review|require.*approval|branch.*protect/i.test(content)) {return true;}
     }
   } catch {
     // no workflows
@@ -162,7 +166,7 @@ export function checkWorkflowsForMergeProtection(workflowDir: string): boolean {
   return false;
 }
 
-export function detectCliDiagnosabilitySignals(targetDir: string): string[] {
+export function detectCliDiagnosabilitySignals(targetDir: string): Array<string> {
   const signals = new Set<string>();
   const probes = [
     detectReadmeSignals(targetDir),

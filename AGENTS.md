@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`reins` is a zero-dependency, evidence-driven harness engineering CLI for coding agents (`doctor`, `traces`, `recall`, `mcp`, `init`).
+`reins` is an evidence-driven harness engineering CLI for coding agents (`doctor`, `traces`, `recall`, `prove`, `interventions`, `replay`, `mcp`, `init`).
 
 ## Product Split
 
@@ -9,15 +9,19 @@
 
 ## Verified Commands
 
-- Install dev types: `cd cli/reins && bun install`
+- Install dependencies: `bun install && (cd cli/reins && bun install)`
 - Tests: `cd cli/reins && bun test`
-- Typecheck: `cd cli/reins && bunx tsc --noEmit`
+- Typecheck: `cd cli/reins && bun run typecheck`
 - Lint: `bun run lint`
 - Static self-check: `cd cli/reins && bun src/index.ts doctor ../.. --no-traces`
 
+- Rule proof: `cd cli/reins && bun src/index.ts prove ../..` or use `reins_prove` with a trusted MCP root.
+- Track findings with `reins interventions --action list`. Keep private ledgers and case files out of version control.
+- Use `reins replay extract .` then `reins replay run .` to check regressions. Preview scrubbed turns locally with `reins traces . --deep --dry-run --full-preview`.
+
 ## Architecture & Invariants
 
-- Zero external runtime dependencies — Node/Bun stdlib only (`node:fs`, `node:path`, `node:crypto`, `node:os`, `node:readline`).
+- Bundle Effect 4 and `@effect/platform-node` for native Node.js and Bun execution. Use the Cloudflare Oxlint preset for linting.
 - Keep command routing in [index.ts](cli/reins/src/index.ts) and reusable logic in `cli/reins/src/lib/` (`checks/`, `traces/`, `commands/`).
 - All CLI commands output deterministic JSON by default (`traces --format markdown` and `--as-skill` are opt-in).
 - Always redact home paths (`~`) and recognizable API/GitHub/Slack/Bearer tokens from trace snippets before writing cache or output.

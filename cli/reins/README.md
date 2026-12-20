@@ -1,25 +1,56 @@
 # reins-cli
 
-Zero-dependency TypeScript CLI for evidence-driven harness engineering (`doctor`, `traces`, `recall`, `mcp`, `init`).
+**The closed-loop harness intelligence CLI & MCP server for coding agents.**
 
-## Commands
+Mines your real local traces across **6 coding-agent harnesses** (**Claude Code, Codex, Cursor, OpenCode, Antigravity & Pi**), proves whether your linter or hooks actually block recurring mistakes, tracks versioned interventions with before/after adherence, replays scrubbed regression cases, and serves 21-day time-decayed error → fix recall locally over CLI or MCP.
+
+Built with **Effect 4** and `@effect/platform-node` for fast native execution on Node.js (≥ 22.5) and Bun. 100% local & `$0` by default.
+
+## Quickstart
 
 ```bash
-npx reins-cli@latest doctor .                     # Lean AGENTS.md + prose-to-lint audit + hooks + local trace evidence
-npx reins-cli@latest doctor . --no-traces         # Static CI check
-npx reins-cli@latest traces .                     # Mine Claude Code & Codex traces for this repo + worktrees
-npx reins-cli@latest traces . --as-skill repo-ops # Export verified runbook as SKILL.md
-npx reins-cli@latest recall "Cannot find module"  # Local BM25 recall of verified error -> fix recoveries
-npx reins-cli@latest mcp                          # Zero-dep MCP stdio server (reins_recall_fix, reins_doctor)
-npx reins-cli@latest init .                       # Minimal AGENTS.md (<40 lines) + CLAUDE.md symlink
+npx reins-cli@latest doctor .                         # Lean AGENTS.md + prose-to-lint + hooks + 6-harness trace signals
+npx reins-cli@latest doctor . --no-traces             # Deterministic static CI check
+npx reins-cli@latest traces .                         # Mine Claude Code, Codex, Cursor, OpenCode, Antigravity & Pi traces
+npx reins-cli@latest prove . [--rule no-explicit-any] # Executably prove active Oxlint/ESLint/Biome/Ruff/hook rules
+npx reins-cli@latest interventions --action propose --path .  # Track versioned fixes, proof, adherence & rollback
+npx reins-cli@latest replay extract .                 # Extract scrubbed offline regression cases across 6 harnesses
+npx reins-cli@latest replay run . --baseline-config old.json --candidate-config new.json
+npx reins-cli@latest recall "Cannot find module"      # Sub-50ms local BM25 recall (21-day half-life)
+npx reins-cli@latest mcp --path .                     # 5-tool MCP stdio server (includes reins_prove & reins_intelligence)
+npx reins-cli@latest init .                           # Minimal AGENTS.md (<40 lines) + CLAUDE.md symlink
 ```
 
-## Pairing with the Reins Skill
+## Opt-in Semantic Audit (`--deep`)
 
-Install the companion skill so coding agents automatically run `reins doctor` / `reins traces`, convert flagged prose and recurring failures into lint rules or hooks (`Workflows/Enforce.md`), prove each new check fails on a violation, and delete the replaced prose:
+```bash
+npx reins-cli@latest traces . --deep --dry-run --full-preview  # Preview every scrubbed outbound turn locally (0 network)
+npx reins-cli@latest traces . --deep --allow-external          # Run LangChain Raven-1 via OpenRouter (OPENROUTER_API_KEY)
+```
+
+Reports `alignment_alerts` only when a head clears its CV-calibrated threshold (`0.45` deceptive completion, `0.25` unauthorized action) and its cited span matches exact local offsets.
+
+## MCP Server (5 Lean Tools)
+
+Add to Claude Code, Codex, Cursor, OpenCode, Antigravity, or Pi:
+
+```json
+{
+  "mcpServers": {
+    "reins": {
+      "command": "npx",
+      "args": ["-y", "reins-cli@latest", "mcp"]
+    }
+  }
+}
+```
+
+Tools: `reins_doctor`, `reins_recall_fix`, `reins_recall_corrections`, `reins_intelligence` (active interventions + enforcement capabilities + cross-harness signals), and `reins_prove` (read-only rule verification pinned to the trusted `--path` repo).
+
+## Companion Agent Skill
 
 ```bash
 npx skills add WellDunDun/reins
 ```
 
-All commands output deterministic JSON by default (`traces --format markdown` and `--as-skill` emit Markdown).
+All commands output deterministic JSON by default (`traces --format markdown` and `--as-skill` emit Markdown). Full documentation and architecture: [github.com/WellDunDun/reins](https://github.com/WellDunDun/reins).

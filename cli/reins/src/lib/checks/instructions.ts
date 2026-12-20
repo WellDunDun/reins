@@ -1,4 +1,5 @@
-import { type Dirent, existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import type { Dirent } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { HarnessCheck } from "../types";
 
@@ -26,8 +27,8 @@ interface MarkdownLink {
 }
 
 // Inspect Markdown links without executing commands or escaping the repo root.
-export function extractMarkdownLinks(markdown: string): MarkdownLink[] {
-  const withoutFences = markdown.replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1\s*$/gm, "");
+export function extractMarkdownLinks(markdown: string): Array<MarkdownLink> {
+  const withoutFences = markdown.replaceAll(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1\s*$/gm, "");
   const result = [...withoutFences.matchAll(/(?<!!)\[([^\]]+)\]\(<?([^\s)>]+)>?(?:\s+"[^"]*")?\)/g)].map((match) => ({
     label: match[1] ?? "",
     target: match[2] ?? "",
@@ -43,7 +44,7 @@ export function extractMarkdownLinks(markdown: string): MarkdownLink[] {
   for (const match of withoutFences.matchAll(/(?<!!)\[([^\]]+)\]\[([^\]]*)\]/g)) {
     const label = match[1] ?? "";
     const target = references.get((match[2] || label).toLowerCase());
-    if (target) result.push({ label, target });
+    if (target) {result.push({ label, target });}
   }
   return result;
 }
@@ -58,23 +59,23 @@ export function isContainedInRoot(root: string, candidate: string): boolean {
 }
 
 function resolveLocalFile(root: string, sourceFile: string, target: string): string | undefined {
-  if (isExternalTarget(target)) return undefined;
+  if (isExternalTarget(target)) {return undefined;}
   let decoded: string;
   try {
     decoded = decodeURIComponent(target.split(/[?#]/)[0] ?? "");
   } catch {
     return undefined;
   }
-  if (!decoded || isAbsolute(decoded)) return undefined;
+  if (!decoded || isAbsolute(decoded)) {return undefined;}
   const candidate = resolve(dirname(sourceFile), decoded);
-  if (!existsSync(candidate)) return undefined;
+  if (!existsSync(candidate)) {return undefined;}
   let actual: string;
   try {
     actual = realpathSync(candidate);
   } catch {
     return undefined;
   }
-  if (!isContainedInRoot(root, actual)) return undefined;
+  if (!isContainedInRoot(root, actual)) {return undefined;}
   try {
     return statSync(actual).isFile() ? actual : undefined;
   } catch {
@@ -82,12 +83,12 @@ function resolveLocalFile(root: string, sourceFile: string, target: string): str
   }
 }
 
-function walkInstructionFiles(root: string): { agents: string[]; adapters: string[] } {
-  const agents: string[] = [];
-  const adapters: string[] = [];
+function walkInstructionFiles(root: string): { agents: Array<string>; adapters: Array<string> } {
+  const agents: Array<string> = [];
+  const adapters: Array<string> = [];
 
   function walk(dir: string): void {
-    let entries: Dirent[];
+    let entries: Array<Dirent>;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
@@ -101,8 +102,8 @@ function walkInstructionFiles(root: string): { agents: string[]; adapters: strin
         }
         continue;
       }
-      if (entry.name === "AGENTS.md") agents.push(full);
-      if (entry.name === "CLAUDE.md") adapters.push(full);
+      if (entry.name === "AGENTS.md") {agents.push(full);}
+      if (entry.name === "CLAUDE.md") {adapters.push(full);}
     }
   }
 
@@ -110,14 +111,14 @@ function walkInstructionFiles(root: string): { agents: string[]; adapters: strin
   return { agents, adapters };
 }
 
-function checkLocalLinks(root: string, filePath: string, relPath: string, content: string): HarnessCheck[] {
-  const checks: HarnessCheck[] = [];
+function checkLocalLinks(root: string, filePath: string, relPath: string, content: string): Array<HarnessCheck> {
+  const checks: Array<HarnessCheck> = [];
   let brokenCount = 0;
   for (const link of extractMarkdownLinks(content)) {
-    if (isExternalTarget(link.target)) continue;
+    if (isExternalTarget(link.target)) {continue;}
     // Allow directory links like `verification/e2e` only if that path exists inside the repo.
     const clean = link.target.split(/[?#]/)[0] ?? "";
-    if (!clean || isAbsolute(clean)) continue;
+    if (!clean || isAbsolute(clean)) {continue;}
     const candidate = resolve(dirname(filePath), clean);
     if (!existsSync(candidate)) {
       brokenCount++;
@@ -162,8 +163,8 @@ function checkLocalLinks(root: string, filePath: string, relPath: string, conten
   return checks;
 }
 
-function inspectAgentsFile(root: string, filePath: string): HarnessCheck[] {
-  const checks: HarnessCheck[] = [];
+function inspectAgentsFile(root: string, filePath: string): Array<HarnessCheck> {
+  const checks: Array<HarnessCheck> = [];
   const rel = relative(root, filePath);
   const safe = resolveLocalFile(root, filePath, "./AGENTS.md");
   if (!safe) {
@@ -179,7 +180,7 @@ function inspectAgentsFile(root: string, filePath: string): HarnessCheck[] {
     ];
   }
 
-  const content = readFileSync(safe, "utf-8");
+  const content = readFileSync(safe, "utf8");
   const lines = content.split("\n").length;
   const words = content.trim().split(/\s+/).filter(Boolean).length;
 
@@ -211,9 +212,9 @@ function inspectAgentsFile(root: string, filePath: string): HarnessCheck[] {
   );
   for (const route of routerLinks) {
     const routerFile = resolveLocalFile(root, filePath, route.target);
-    if (!routerFile) continue;
+    if (!routerFile) {continue;}
     const routerRel = relative(root, routerFile);
-    checks.push(...checkLocalLinks(root, routerFile, routerRel, readFileSync(routerFile, "utf-8")));
+    checks.push(...checkLocalLinks(root, routerFile, routerRel, readFileSync(routerFile, "utf8")));
   }
 
   return checks;
@@ -245,9 +246,9 @@ function inspectClaudeAdapter(root: string, filePath: string): HarnessCheck {
     };
   }
 
-  const content = readFileSync(safe, "utf-8");
+  const content = readFileSync(safe, "utf8");
   const isSymlinkAlias = safe === canonical;
-  const isExactCopy = content === readFileSync(canonical, "utf-8");
+  const isExactCopy = content === readFileSync(canonical, "utf8");
   if (isSymlinkAlias || isExactCopy) {
     return {
       code: "instructions.adapter-sync",
@@ -276,10 +277,10 @@ function inspectClaudeAdapter(root: string, filePath: string): HarnessCheck {
   };
 }
 
-export function inspectInstructions(targetDir: string): HarnessCheck[] {
+export function inspectInstructions(targetDir: string): Array<HarnessCheck> {
   const root = realpathSync(resolve(targetDir));
   const { agents, adapters } = walkInstructionFiles(root);
-  const checks: HarnessCheck[] = [];
+  const checks: Array<HarnessCheck> = [];
 
   const rootAgents = resolve(root, "AGENTS.md");
   if (!agents.includes(rootAgents)) {

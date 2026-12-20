@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { asRecord, parseJsonRecord } from "../schemas";
 
 export interface InitOptions {
   path: string;
@@ -8,25 +9,37 @@ export interface InitOptions {
   symlinkClaude?: boolean;
 }
 
+export interface InitResult {
+  command: "init";
+  schema_version: "2.0";
+  project: string;
+  target: string;
+  created: Array<string>;
+  skipped: Array<string>;
+  next_step: string;
+}
+
 function detectCommands(targetDir: string): { install: string; test: string; lint: string; typecheck: string } {
   const pkgPath = join(targetDir, "package.json");
   if (existsSync(pkgPath)) {
     try {
-      const pkg = JSON.parse(readFileSync(pkgPath, "utf-8")) as { scripts?: Record<string, string> };
-      const scripts = pkg.scripts ?? {};
-      const runner =
-        existsSync(join(targetDir, "bun.lock")) || existsSync(join(targetDir, "bun.lockb"))
-          ? "bun"
-          : existsSync(join(targetDir, "pnpm-lock.yaml"))
-            ? "pnpm"
-            : "npm";
-      const run = runner === "npm" || runner === "bun" ? `${runner} run` : runner;
-      return {
-        install: `${runner} install`,
-        test: "test" in scripts ? `${run} test` : `${run} test # TODO: verify`,
-        lint: "lint" in scripts ? `${run} lint` : "# TODO: add linter script",
-        typecheck: "typecheck" in scripts ? `${run} typecheck` : "# TODO: add typecheck script",
-      };
+      const pkg = parseJsonRecord(readFileSync(pkgPath, "utf8"));
+      if (pkg) {
+        const scripts = asRecord(pkg.scripts) ?? {};
+        const runner =
+          existsSync(join(targetDir, "bun.lock")) || existsSync(join(targetDir, "bun.lockb"))
+            ? "bun"
+            : existsSync(join(targetDir, "pnpm-lock.yaml"))
+              ? "pnpm"
+              : "npm";
+        const run = runner === "npm" || runner === "bun" ? `${runner} run` : runner;
+        return {
+          install: `${runner} install`,
+          test: "test" in scripts ? `${run} test` : `${run} test # TODO: verify`,
+          lint: "lint" in scripts ? `${run} lint` : "# TODO: add linter script",
+          typecheck: "typecheck" in scripts ? `${run} typecheck` : "# TODO: add typecheck script",
+        };
+      }
     } catch {
       // fallback below
     }
@@ -81,23 +94,18 @@ Keep this file concise (<60 lines). Put deterministic style/safety rules in lint
 `;
 }
 
-export function runInit(options: InitOptions): void {
+export function scaffoldRepo(options: InitOptions): InitResult {
   const targetDir = resolve(options.path);
-  if (!existsSync(targetDir)) {
-    console.error(JSON.stringify({ error: `Directory does not exist: ${targetDir}` }));
-    process.exit(1);
-  }
-
   const projectName = options.name || basename(targetDir);
   const agentsPath = join(targetDir, "AGENTS.md");
-  const created: string[] = [];
-  const skipped: string[] = [];
+  const created: Array<string> = [];
+  const skipped: Array<string> = [];
 
   if (existsSync(agentsPath) && !options.force) {
     skipped.push("AGENTS.md");
   } else {
     const cmds = detectCommands(targetDir);
-    writeFileSync(agentsPath, renderLeanAgentsMd(projectName, cmds), "utf-8");
+    writeFileSync(agentsPath, renderLeanAgentsMd(projectName, cmds), "utf8");
     created.push("AGENTS.md");
   }
 
@@ -107,7 +115,9 @@ export function runInit(options: InitOptions): void {
       skipped.push("CLAUDE.md");
     } else {
       try {
-        if (existsSync(claudePath)) unlinkSync(claudePath);
+        if (existsSync(claudePath)) {
+          unlinkSync(claudePath);
+        }
         symlinkSync("AGENTS.md", claudePath);
         created.push("CLAUDE.md -> AGENTS.md");
       } catch {
@@ -116,19 +126,22 @@ export function runInit(options: InitOptions): void {
     }
   }
 
-  console.log(
-    JSON.stringify(
-      {
-        command: "init",
-        schema_version: "2.0",
-        project: projectName,
-        target: targetDir,
-        created,
-        skipped,
-        next_step: "Run 'reins doctor .' to check instructions, hooks, and real agent traces.",
-      },
-      null,
-      2,
-    ),
-  );
+  return {
+    command: "init",
+    schema_version: "2.0",
+    project: projectName,
+    target: targetDir,
+    created,
+    skipped,
+    next_step: "Run 'reins doctor .' to check instructions, hooks, and real agent traces.",
+  };
+}
+
+export function runInit(options: InitOptions): void {
+  const targetDir = resolve(options.path);
+  if (!existsSync(targetDir)) {
+    console.error(JSON.stringify({ error: `Directory does not exist: ${targetDir}` }));
+    process.exit(1);
+  }
+  console.log(JSON.stringify(scaffoldRepo(options), null, 2));
 }

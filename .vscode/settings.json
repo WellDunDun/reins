@@ -1,0 +1,4 @@
+{
+  "typescript.tsdk": "./cli/reins/node_modules/typescript/lib",
+  "typescript.enablePromptUseWorkspaceTsdk": true
+}

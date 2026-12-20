@@ -15,7 +15,18 @@ export interface RecallOptions {
   scanLimit?: number;
 }
 
-export function runRecall(options: RecallOptions): void {
+export interface RecallReport {
+  command: "recall";
+  schema_version: "2.0";
+  query: string;
+  scope: string;
+  indexed_sessions: number;
+  error_fixes?: ReturnType<typeof recallFromEpisodes>["error_fixes"];
+  corrections?: ReturnType<typeof recallFromEpisodes>["corrections"];
+  precedents?: ReturnType<typeof recallFromEpisodes>["precedents"];
+}
+
+export function buildRecallReport(options: RecallOptions): RecallReport {
   let episodes = Object.values(loadTraceCache(options.cachePath).episodes);
 
   if (options.sync || options.traceDir || episodes.length === 0) {
@@ -40,18 +51,16 @@ export function runRecall(options: RecallOptions): void {
     limit: options.limit ?? 5,
   });
 
-  console.log(
-    JSON.stringify(
-      {
-        command: "recall",
-        schema_version: "2.0",
-        query: options.query,
-        scope: targetDir ? targetDir : "all",
-        indexed_sessions: episodes.length,
-        ...results,
-      },
-      null,
-      2,
-    ),
-  );
+  return {
+    command: "recall",
+    schema_version: "2.0",
+    query: options.query,
+    scope: targetDir ? targetDir : "all",
+    indexed_sessions: episodes.length,
+    ...results,
+  };
+}
+
+export function runRecall(options: RecallOptions): void {
+  console.log(JSON.stringify(buildRecallReport(options), null, 2));
 }

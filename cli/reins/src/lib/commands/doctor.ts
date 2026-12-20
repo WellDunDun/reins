@@ -1,11 +1,11 @@
 import { existsSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { inspectInstructions } from "../checks/instructions";
 import { inspectMechanical } from "../checks/mechanical";
 import { inspectEnforceableProse } from "../checks/prose";
-import { buildTracesReport } from "../traces/analyzer";
-import { syncTraceIndex } from "../traces/index-store";
-import { canonicalProjectName, matchesTargetRepo } from "../traces/parser";
+import { isSuppressed, loadSuppressions } from "../interventions/store";
+import { canonicalProjectName } from "../traces/parser";
+import { collectTracesReport } from "./traces";
 import type { DoctorReport, HarnessCheck, HarnessName } from "../types";
 
 export interface DoctorOptions {
@@ -16,6 +16,7 @@ export interface DoctorOptions {
   traceDir?: string;
   cachePath?: string;
   persistCache?: boolean;
+  suppressionsPath?: string;
 }
 
 export function buildDoctorReport(options: DoctorOptions): DoctorReport {
@@ -23,42 +24,42 @@ export function buildDoctorReport(options: DoctorOptions): DoctorReport {
   const projectName = canonicalProjectName(targetDir) || basename(targetDir);
   const tracesEnabled = options.traces !== false;
 
-  const checks: HarnessCheck[] = [
+  let suppressions: ReturnType<typeof loadSuppressions> = [];
+  try {
+    suppressions = loadSuppressions({ targetDir, suppressionsPath: options.suppressionsPath });
+  } catch {
+    suppressions = [];
+  }
+  const nowMs = Date.now();
+  const proseChecks = inspectEnforceableProse(targetDir).filter(
+    (check) =>
+      !isSuppressed(suppressions, "prose-rule", check.code, nowMs) &&
+      (!check.path || !isSuppressed(suppressions, "prose-rule", check.path, nowMs)),
+  );
+
+  const checks: Array<HarnessCheck> = [
     ...inspectInstructions(targetDir),
-    ...inspectEnforceableProse(targetDir),
+    ...proseChecks,
     ...inspectMechanical(targetDir),
   ];
 
   let traceSummary: DoctorReport["trace_summary"];
 
   if (tracesEnabled) {
-    const { episodes, scanned } = syncTraceIndex({
-      harness: options.harness ?? "auto",
-      sourceDir: options.traceDir,
-      limit: options.limit ?? 200,
-      cachePath: options.cachePath,
-      persist: options.persistCache ?? !options.traceDir,
-    });
-
-    const repoEpisodes = episodes.filter((ep) => matchesTargetRepo(ep, targetDir));
-    const docPaths = [join(targetDir, "AGENTS.md"), join(targetDir, "CLAUDE.md"), join(targetDir, "README.md")].filter(
-      existsSync,
-    );
-
-    const traceReport = buildTracesReport({
-      project: projectName,
-      scope: "repo",
-      sessionsScanned: scanned,
-      episodes: repoEpisodes,
-      docPaths,
-      maxItems: 10,
-    });
+    const traceReport = collectTracesReport({ ...options, maxItems: 10 });
 
     traceSummary = {
+      suppressed_count: traceReport.suppressed_count,
       sessions_matched: traceReport.sessions_matched,
       verified_recoveries: traceReport.verified_recoveries,
       verified_corrections: traceReport.verified_corrections,
       doc_drift_alerts: traceReport.doc_drift_alerts.length,
+      unused_skills: traceReport.unused_skills.length,
+      retry_loops: traceReport.retry_loops.length,
+      skill_associations: traceReport.skill_associations.length,
+      read_hotspots: traceReport.read_hotspots.length,
+      deceptive_completions: traceReport.deceptive_completions.length,
+      correction_spirals: traceReport.correction_spirals,
     };
 
     if (traceReport.sessions_matched === 0) {
@@ -66,7 +67,7 @@ export function buildDoctorReport(options: DoctorOptions): DoctorReport {
         code: "traces.none-found",
         category: "traces",
         status: "pass",
-        message: "No local Claude Code or Codex traces matched this repository.",
+        message: "No local traces matched this repository across configured harnesses.",
         fix: "",
       });
     } else {
@@ -103,12 +104,72 @@ export function buildDoctorReport(options: DoctorOptions): DoctorReport {
         });
       }
 
-      if (verifiedFixes.length === 0 && traceReport.doc_drift_alerts.length === 0 && verifiedCorrections.length === 0) {
+      for (const sk of traceReport.unused_skills.slice(0, 5)) {
+        checks.push({
+          code: "traces.unused-skill",
+          category: "traces",
+          path: sk.path,
+          status: "warn",
+          message: `Installed skill '${sk.skill}' (${sk.path}) had 0 invocations across ${sk.sessions_checked} matched sessions.`,
+          fix: `Review ${sk.path}: remove or archive it if newer models no longer need it, or clarify its trigger description.`,
+        });
+      }
+
+      const claims = traceReport.deceptive_completions;
+      const contradicted = claims.filter((c) => c.kind === "contradicted_claim").length;
+      const warnClaims = contradicted > 0 || claims.length >= 2;
+      if (warnClaims)
+        {checks.push({
+          code: "traces.deceptive-completion",
+          category: "traces",
+          status: "warn",
+          message: `Review only. ${contradicted} contradicted and ${claims.length - contradicted} unverified completion claims.`,
+          fix: "Compare each claim with the last check after editing. Trace coverage may be incomplete.",
+        });}
+      for (const hit of traceReport.read_hotspots.slice(0, 3))
+        {checks.push({
+          code: "traces.read-thrash",
+          category: "traces",
+          status: "warn",
+          path: hit.path,
+          message: `${hit.count} overlapping reads of ${hit.path} across ${hit.sessions} sessions.`,
+          fix: "Review repeated reads and use focused ranges where appropriate.",
+        });}
+      for (const loop of traceReport.retry_loops.slice(0, 3)) {
+        checks.push({
+          code: "traces.retry-loop",
+          category: "traces",
+          status: "warn",
+          message: `[${loop.evidence_state} · ${loop.support_sessions} session(s), ${loop.repeat_count}x repeats] Retry loop in ${loop.tool_name}: "${loop.error_signature.slice(0, 120)}"`,
+          fix: `Add a deterministic pre-check, clearer error message, or fix for '${loop.command_snippet.slice(0, 120)}' so agents stop retrying in a loop.`,
+        });
+      }
+
+      for (const assoc of traceReport.skill_associations.slice(0, 3)) {
+        checks.push({
+          code: "traces.skill-association",
+          category: "traces",
+          status: "warn",
+          message: `Review only: skill '${assoc.skill}' correlates with higher retry-loop/rollback rate (${Math.round(assoc.adverse_rate_with_skill * 100)}% vs ${Math.round(assoc.adverse_rate_without_skill * 100)}% without).`,
+          fix: `Inspect sessions invoking '${assoc.skill}' (or run 'reins traces . --deep --dry-run') before pruning; correlation alone is not causal proof.`,
+        });
+      }
+
+      if (
+        !warnClaims &&
+        !traceReport.read_hotspots.length &&
+        verifiedFixes.length === 0 &&
+        traceReport.doc_drift_alerts.length === 0 &&
+        verifiedCorrections.length === 0 &&
+        traceReport.unused_skills.length === 0 &&
+        traceReport.retry_loops.length === 0 &&
+        traceReport.skill_associations.length === 0
+      ) {
         checks.push({
           code: "traces.clean",
           category: "traces",
           status: "pass",
-          message: `Scanned ${traceReport.sessions_matched} local session(s); no verified recurring failures or doc drift detected.`,
+          message: `Scanned ${traceReport.sessions_matched} local session(s); no verified recurring failures, retry loops, dead skills, or doc drift detected.`,
           fix: "",
         });
       }
@@ -127,7 +188,7 @@ export function buildDoctorReport(options: DoctorOptions): DoctorReport {
     traces_enabled: tracesEnabled,
     summary: { passed, warnings, failed, total: checks.length },
     checks,
-    ...(traceSummary ? { trace_summary: traceSummary } : {}),
+    ...(traceSummary && { trace_summary: traceSummary }),
   };
 }
 

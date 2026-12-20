@@ -12,26 +12,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
 
-      - name: Install dependencies
+      - name: Install root tooling
+        run: bun install
+
+      - name: Install CLI dependencies
         working-directory: cli/reins
         run: bun install
 
-      - name: Lint
-        continue-on-error: true
-        run: bun run lint
+      - name: Lint (Cloudflare Oxlint + Effect tsgo)
+        run: bunx effect-tsgo oxlint --type-aware cli/reins/src
+
+      - name: Typecheck (Effect tsgo)
+        working-directory: cli/reins
+        run: bun run typecheck
+
+      - name: Build CLI bundle
+        working-directory: cli/reins
+        run: bun run build
 
       - name: Run tests
         working-directory: cli/reins
         run: bun test
 
-      - name: Typecheck
+      - name: Self-doctor (via bundled Node binary)
         working-directory: cli/reins
-        run: bunx tsc --noEmit
-
-      - name: Self-doctor
-        working-directory: cli/reins
-        run: bun src/index.ts doctor ../.. --no-traces
+        run: node bin/reins.cjs doctor ../.. --no-traces

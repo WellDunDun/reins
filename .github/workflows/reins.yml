@@ -1,0 +1,46 @@
+name: Reins Prove
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install root tooling
+        run: bun install
+
+      - name: Install CLI dependencies
+        working-directory: cli/reins
+        run: bun install
+
+      - name: Build CLI bundle
+        working-directory: cli/reins
+        run: bun run build
+
+      - name: Reins doctor (0 failures, 0 warnings)
+        working-directory: cli/reins
+        run: |
+          OUT=$(node bin/reins.cjs doctor ../.. --no-traces)
+          echo "$OUT"
+          node -e 'const d = JSON.parse(process.argv[1]); if (d.summary.failed > 0 || d.summary.warnings > 0) { console.error("Doctor check failed:", d.summary); process.exit(1); }' "$OUT"
+
+      - name: Reins prove (every detected rule proven)
+        working-directory: cli/reins
+        run: |
+          OUT=$(node bin/reins.cjs prove ../..)
+          echo "$OUT"
+          node -e 'const d = JSON.parse(process.argv[1]); if (d.total === 0 || d.proven !== d.total) { console.error("Unproven rules:", d); process.exit(1); }' "$OUT"

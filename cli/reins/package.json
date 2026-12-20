@@ -1,7 +1,7 @@
 {
   "name": "reins-cli",
-  "version": "0.3.0",
-  "description": "Evidence-driven harness engineering CLI — prose-to-lint auditing, lean AGENTS.md checks, hooks, and trace-mined fixes from Claude Code & Codex",
+  "version": "0.4.0",
+  "description": "Evidence-driven harness engineering CLI — prose-to-lint auditing, lean AGENTS.md checks, hooks, and trace-mined fixes from Claude Code, Codex, Cursor, OpenCode, Antigravity & Pi",
   "type": "module",
   "license": "MIT",
   "author": "Daniel Petro",
@@ -22,12 +22,17 @@
     "mcp",
     "developer-tools",
     "claude-code",
-    "codex"
+    "codex",
+    "cursor",
+    "opencode",
+    "antigravity",
+    "pi"
   ],
   "bin": {
     "reins": "bin/reins.cjs"
   },
   "files": [
+    "dist/",
     "src/",
     "bin/",
     "README.md",
@@ -35,10 +40,18 @@
   ],
   "scripts": {
     "start": "bun src/index.ts",
+    "build": "bun build src/index.ts --outdir dist --target node --format esm --entry-naming index.mjs",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bunx effect-tsgo tsc -p tsconfig.json"
   },
   "devDependencies": {
-    "@types/bun": "latest"
+    "@effect/tsgo": "^0.79.0",
+    "@types/bun": "latest",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  },
+  "dependencies": {
+    "@effect/platform-node": "^4.2.1",
+    "effect": "^4.2.1"
   }
 }

@@ -1,13 +1,10 @@
-import { type Dirent, existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { inspectRepoEnforcement } from "../enforcement/proof";
+import type { RepoEnforcementContext } from "../enforcement/proof";
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import type { Dirent } from 'node:fs';
 import { join, relative, resolve } from "node:path";
 import type { HarnessCheck } from "../types";
 import { isContainedInRoot } from "./instructions";
-
-interface RepoEnforcementContext {
-  linterName: string;
-  hasHooks: boolean;
-  enforcedCapabilities: Set<string>;
-}
 
 interface ProseRulePattern {
   id: string;
@@ -18,9 +15,10 @@ interface ProseRulePattern {
   fix: (ctx: RepoEnforcementContext) => string;
 }
 
-const ENFORCEABLE_PATTERNS: ProseRulePattern[] = [
+const ENFORCEABLE_PATTERNS: Array<ProseRulePattern> = [
   {
     id: "forbidden-import",
+    capability: "no-restricted-imports",
     target: "lint-or-type",
     pattern: /\b(?:never|don'?t|do not|forbid|avoid|must not)\s+(?:import|require)\b/i,
     reason: "Import restriction stated in prose",
@@ -29,15 +27,16 @@ const ENFORCEABLE_PATTERNS: ProseRulePattern[] = [
   },
   {
     id: "no-any",
-    capability: "no-any",
+    capability: "no-explicit-any",
     target: "lint-or-type",
-    pattern: /\b(?:never|don'?t|do not|avoid|forbid|no)\s+(?:use\s+)?`?any`?\s+(?:type|types)?\b|\bnoExplicitAny\b/i,
+    pattern: /\b(?:never|don'?t|do not|avoid|forbid|no)\s+(?:use\s+)?(?:`any`|any\b(?:\s+types?\b|(?=[.!?]|$)))|\bnoExplicitAny\b/i,
     reason: "TypeScript `any` ban stated in prose",
     fix: (ctx) =>
-      `Enforce 'noExplicitAny' as an error in ${ctx.linterName} / tsconfig strict mode, verify it fails on a violation, then delete this prose line.`,
+      `Enforce 'noExplicitAny' as an error in ${ctx.linterName}, verify it fails on a violation, then delete this prose line.`,
   },
   {
     id: "no-console",
+    capability: "no-console",
     target: "lint-or-type",
     pattern: /\b(?:never|don'?t|do not|avoid|no)\s+(?:leave|use)?\s*`?console\.(?:log|debug|warn)`?/i,
     reason: "Console usage ban stated in prose",
@@ -45,8 +44,32 @@ const ENFORCEABLE_PATTERNS: ProseRulePattern[] = [
       `Enforce no-console in ${ctx.linterName} with an error naming the project logger, verify it fails on a violation, then delete this prose line.`,
   },
   {
+    id: "no-print",
+    capability: "T201",
+    target: "lint-or-type",
+    pattern: /\b(?:never|don'?t|do not|avoid|no)\s+(?:use\s+)?`?print\s*\(/i,
+    reason: "Python print ban stated in prose",
+    fix: () => "Enable Ruff T201 and verify it on a print statement.",
+  },
+  {
+    id: "unused-imports",
+    capability: "no-unused-imports",
+    target: "lint-or-type",
+    pattern: /\b(?:never|don'?t|do not|avoid|no)\s+(?:(?:leave|use|keep)\s+)?unused\s+imports?\b/i,
+    reason: "Unused import ban stated in prose",
+    fix: (ctx) => `Enable the unused import rule in ${ctx.linterName} and verify it on an unused import.`,
+  },
+  {
+    id: "unused-vars",
+    capability: "no-unused-vars",
+    target: "lint-or-type",
+    pattern: /\b(?:never|don'?t|do not|avoid|no)\s+(?:(?:leave|use|declare)\s+)?unused\s+(?:variables?|vars?)\b/i,
+    reason: "Unused variable ban stated in prose",
+    fix: (ctx) => `Enable the unused variable rule in ${ctx.linterName}, then verify it on a violation.`,
+  },
+  {
     id: "use-const",
-    capability: "use-const",
+    capability: "prefer-const",
     target: "lint-or-type",
     pattern: /\b(?:always|prefer)\s+(?:use\s+)?`?const`?\s+over\s+`?let`?\b/i,
     reason: "Variable `const` preference stated in prose",
@@ -62,6 +85,7 @@ const ENFORCEABLE_PATTERNS: ProseRulePattern[] = [
   },
   {
     id: "default-export",
+    capability: "no-default-export",
     target: "lint-or-type",
     pattern: /\b(?:never|don'?t|do not|avoid|no)\s+(?:use\s+)?default\s+exports?\b|\bprefer\s+named\s+exports?\b/i,
     reason: "Export style rule stated in prose",
@@ -70,7 +94,7 @@ const ENFORCEABLE_PATTERNS: ProseRulePattern[] = [
   },
   {
     id: "import-sorting",
-    capability: "organize-imports",
+    capability: "sort-imports",
     target: "lint-or-type",
     pattern: /\bsort\s+imports?\s+alphabetically\b|\bkeep\s+imports?\s+sorted\b/i,
     reason: "Import-sorting rule stated in prose",
@@ -103,8 +127,24 @@ const ENFORCEABLE_PATTERNS: ProseRulePattern[] = [
       `Configure indentation/semicolons in ${ctx.linterName} / formatter config, then delete this prose line.`,
   },
   {
+    id: "lint-hook",
+    capability: "lint-hook",
+    target: "hook-or-script",
+    pattern: /\b(?:always|must)\s+run\s+(?:the\s+)?(?:lint|linter|eslint|oxlint|ruff|biome)\s+before\s+commit/i,
+    reason: "Pre-commit lint requirement stated in prose",
+    fix: () => "Run lint in a pre-commit hook and link the check.",
+  },
+  {
+    id: "typecheck-hook",
+    capability: "typecheck-hook",
+    target: "hook-or-script",
+    pattern: /\b(?:always|must)\s+run\s+(?:the\s+)?(?:type[- ]?check|tsc)\s+before\s+commit/i,
+    reason: "Pre-commit typecheck requirement stated in prose",
+    fix: () => "Run typechecking in a pre-commit hook and link the check.",
+  },
+  {
     id: "secret-commit-prose",
-    capability: "secret-hook",
+    capability: "secret-scan",
     target: "hook-or-script",
     pattern: /\b(?:never|don'?t|do not)\s+commit\s+(?:secrets?|credentials?|\.env|api\s*keys?|tokens?)\b/i,
     reason: "Secret-commit ban stated in prose",
@@ -115,6 +155,7 @@ const ENFORCEABLE_PATTERNS: ProseRulePattern[] = [
   },
   {
     id: "dangerous-shell-prose",
+    capability: "destructive-hook",
     target: "hook-or-script",
     pattern:
       /\b(?:never|don'?t|do not)\s+(?:run|execute)\s+`?(?:rm\s+-rf|git\s+push\s+--force|git\s+reset\s+--hard)`?/i,
@@ -131,97 +172,6 @@ const ALREADY_LINKED_TO_ENFORCER_RE =
 // Lines explaining meta-policy about linters/hooks (e.g. "Put deterministic rules in linters...") are not violations.
 const META_POLICY_RE =
   /\binstead of (?:adding more )?prose\b|\benforce(?:d)? (?:it )?with a lint|\blink the check here\b/i;
-
-function isRuleActive(val: unknown): boolean {
-  if (val === "error" || val === "warn") return true;
-  if (typeof val === "object" && val !== null && "level" in val) {
-    const lvl = (val as { level?: unknown }).level;
-    return lvl === "error" || lvl === "warn";
-  }
-  return false;
-}
-
-function parseBiomeCapabilities(biomePath: string, enforcedCapabilities: Set<string>): void {
-  try {
-    // Strip simple line comments so biome.jsonc parses cleanly too.
-    const raw = readFileSync(biomePath, "utf-8").replace(/^\s*\/\/.*$/gm, "");
-    const cfg = JSON.parse(raw) as {
-      organizeImports?: { enabled?: boolean };
-      formatter?: { enabled?: boolean };
-      javascript?: { formatter?: { quoteStyle?: string } };
-      linter?: {
-        enabled?: boolean;
-        rules?: {
-          suspicious?: Record<string, unknown>;
-          style?: Record<string, unknown>;
-        };
-      };
-    };
-
-    if (cfg.linter?.enabled !== false) {
-      if (isRuleActive(cfg.linter?.rules?.suspicious?.noExplicitAny)) enforcedCapabilities.add("no-any");
-      if (isRuleActive(cfg.linter?.rules?.style?.useConst)) enforcedCapabilities.add("use-const");
-      if (isRuleActive(cfg.linter?.rules?.style?.noVar)) enforcedCapabilities.add("no-var");
-    }
-    if (cfg.organizeImports?.enabled === true) {
-      enforcedCapabilities.add("organize-imports");
-    }
-    if (cfg.formatter?.enabled === true) {
-      const quoteStyle = cfg.javascript?.formatter?.quoteStyle;
-      if (quoteStyle === "single") enforcedCapabilities.add("quotes-single");
-      if (quoteStyle === "double") enforcedCapabilities.add("quotes-double");
-    }
-  } catch {
-    // ignore unreadable or non-JSONC config
-  }
-}
-
-function detectRepoEnforcementContext(targetDir: string): RepoEnforcementContext {
-  const enforcedCapabilities = new Set<string>();
-  let linterName = "your linter (biome / oxlint / eslint / ruff)";
-
-  const biomePath = existsSync(join(targetDir, "biome.json"))
-    ? join(targetDir, "biome.json")
-    : existsSync(join(targetDir, "biome.jsonc"))
-      ? join(targetDir, "biome.jsonc")
-      : null;
-
-  if (biomePath) {
-    linterName = "biome.json";
-    parseBiomeCapabilities(biomePath, enforcedCapabilities);
-  } else if (existsSync(join(targetDir, "tools", "oxlint")) || existsSync(join(targetDir, ".oxlintrc.json"))) {
-    linterName = "oxlint";
-  } else if (
-    ["eslint.config.js", "eslint.config.mjs", "eslint.config.ts", ".eslintrc.json", ".eslintrc.js"].some((f) =>
-      existsSync(join(targetDir, f)),
-    )
-  ) {
-    linterName = "eslint";
-  } else if (existsSync(join(targetDir, "ruff.toml")) || existsSync(join(targetDir, ".ruff.toml"))) {
-    linterName = "ruff";
-  }
-
-  const hasHooks =
-    existsSync(join(targetDir, ".husky")) ||
-    existsSync(join(targetDir, ".githooks")) ||
-    existsSync(join(targetDir, ".lefthook.yml")) ||
-    existsSync(join(targetDir, "lefthook.yml")) ||
-    existsSync(join(targetDir, ".pre-commit-config.yaml")) ||
-    existsSync(join(targetDir, ".claude", "settings.json"));
-
-  const preCommitPath = join(targetDir, ".husky", "pre-commit");
-  if (existsSync(preCommitPath)) {
-    try {
-      if (/gitleaks|secret|trufflehog/i.test(readFileSync(preCommitPath, "utf-8"))) {
-        enforcedCapabilities.add("secret-hook");
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  return { linterName, hasHooks, enforcedCapabilities };
-}
 
 const IGNORED_DIRS = new Set([
   ".git",
@@ -241,15 +191,15 @@ const IGNORED_DIRS = new Set([
   ".agents",
 ]);
 
-function collectProseTargets(root: string): string[] {
-  const candidates: string[] = [];
+function collectProseTargets(root: string): Array<string> {
+  const candidates: Array<string> = [];
   const seenReal = new Set<string>();
 
   const addIfContained = (filePath: string): void => {
-    if (!existsSync(filePath)) return;
+    if (!existsSync(filePath)) {return;}
     try {
       const actual = realpathSync(filePath);
-      if (!isContainedInRoot(root, actual) || seenReal.has(actual)) return;
+      if (!isContainedInRoot(root, actual) || seenReal.has(actual)) {return;}
       seenReal.add(actual);
       candidates.push(filePath);
     } catch {
@@ -258,8 +208,8 @@ function collectProseTargets(root: string): string[] {
   };
 
   function walkAgents(dir: string, depth: number): void {
-    if (depth > 4) return;
-    let entries: Dirent[];
+    if (depth > 4) {return;}
+    let entries: Array<Dirent>;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
@@ -281,9 +231,13 @@ function collectProseTargets(root: string): string[] {
 
   walkAgents(root, 0);
 
-  for (const rulesDir of [join(root, ".claude", "rules"), join(root, ".cursor", "rules")]) {
-    if (!existsSync(rulesDir)) continue;
-    let entries: Dirent[];
+  for (const rulesDir of [
+    join(root, ".claude", "rules"),
+    join(root, ".cursor", "rules"),
+    join(root, ".opencode", "rules"),
+  ]) {
+    if (!existsSync(rulesDir)) {continue;}
+    let entries: Array<Dirent>;
     try {
       entries = readdirSync(rulesDir, { withFileTypes: true });
     } catch {
@@ -299,16 +253,16 @@ function collectProseTargets(root: string): string[] {
   return candidates;
 }
 
-function scanProseFile(root: string, filePath: string, ctx: RepoEnforcementContext): HarnessCheck[] {
+function scanProseFile(root: string, filePath: string, ctx: RepoEnforcementContext): Array<HarnessCheck> {
   const rel = relative(root, filePath);
   let content: string;
   try {
-    content = readFileSync(filePath, "utf-8");
+    content = readFileSync(filePath, "utf8");
   } catch {
     return [];
   }
 
-  const checks: HarnessCheck[] = [];
+  const checks: Array<HarnessCheck> = [];
   const lines = content.split("\n");
   let inFence = false;
 
@@ -319,23 +273,32 @@ function scanProseFile(root: string, filePath: string, ctx: RepoEnforcementConte
       inFence = !inFence;
       continue;
     }
-    if (inFence || trimmed.length < 10 || trimmed.startsWith("#")) continue;
-    if (ALREADY_LINKED_TO_ENFORCER_RE.test(trimmed) || META_POLICY_RE.test(trimmed)) continue;
+    if (inFence || trimmed.length < 10 || trimmed.startsWith("#")) {continue;}
+    if (ALREADY_LINKED_TO_ENFORCER_RE.test(trimmed) || META_POLICY_RE.test(trimmed)) {continue;}
 
     for (const rule of ENFORCEABLE_PATTERNS) {
-      if (!rule.pattern.test(trimmed)) continue;
-      const alreadyEnforced = rule.capability !== undefined && ctx.enforcedCapabilities.has(rule.capability);
+      if (!rule.pattern.test(trimmed)) {continue;}
+      const capability = rule.capability ?? `indent-${trimmed.match(/\b([24])[\s-]space\s+indent/i)?.[1] ?? ""}`;
+      const evidence = ctx.sources.find((source) => {
+        if (!source.rules.has(capability)) {return false;}
+        if (capability === "no-console" && source.enforcer === "ruff") {return false;}
+        if (capability === "no-restricted-imports") {
+          const path = source.restrictedImport;
+          return path && trimmed.includes(path);
+        }
+        return true;
+      });
       const lineNum = i + 1;
       checks.push({
-        code: alreadyEnforced ? "prose.duplicate-enforced" : `prose.enforceable.${rule.target}`,
+        code: evidence ? "prose.duplicate-enforced" : `prose.enforceable.${rule.target}`,
         category: "instructions",
         path: `${rel}:${lineNum}`,
         status: "warn",
-        message: alreadyEnforced
-          ? `Duplicate prose at ${rel}:${lineNum} (${rule.reason} — already enforced by ${ctx.linterName}/hooks): "${trimmed.slice(0, 120)}"`
+        message: evidence
+          ? `Duplicate prose at ${rel}:${lineNum} (${rule.reason} — ${capability} configured in ${evidence.path}): "${trimmed.slice(0, 120)}"`
           : `Enforceable prose at ${rel}:${lineNum} (${rule.reason} → ${rule.target}): "${trimmed.slice(0, 120)}"`,
-        fix: alreadyEnforced
-          ? `Delete line ${lineNum} in ${rel} — never keep duplicate prose beside an active deterministic check.`
+        fix: evidence
+          ? `Verify that ${evidence.path} covers this case, then remove line ${lineNum} in ${rel}.`
           : rule.fix(ctx),
       });
       break;
@@ -345,11 +308,11 @@ function scanProseFile(root: string, filePath: string, ctx: RepoEnforcementConte
   return checks;
 }
 
-export function inspectEnforceableProse(targetDir: string): HarnessCheck[] {
+export function inspectEnforceableProse(targetDir: string): Array<HarnessCheck> {
   const root = realpathSync(resolve(targetDir));
-  const ctx = detectRepoEnforcementContext(root);
+  const ctx = inspectRepoEnforcement(root);
   const files = collectProseTargets(root);
-  const findings: HarnessCheck[] = [];
+  const findings: Array<HarnessCheck> = [];
 
   for (const file of files) {
     findings.push(...scanProseFile(root, file, ctx));

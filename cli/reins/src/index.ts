@@ -1,171 +1,417 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 
-import { runDoctor } from "./lib/commands/doctor";
-import { runInit } from "./lib/commands/init";
+import { NodeRuntime, NodeServices } from "@effect/platform-node";
+import { Effect, Layer, Option } from "effect";
+import { Argument, CliError, Command, Flag } from "effect/cli";
+import { ACTIONS, FINDINGS } from "./lib/commands/interventions";
+import { PROOF_RULE_KINDS } from "./lib/enforcement/proof";
 import { runMcpServer } from "./lib/commands/mcp";
-import { runRecall } from "./lib/commands/recall";
-import { runTraces } from "./lib/commands/traces";
+import { HarnessEngine, ReinsLiveLayer } from "./lib/services";
+import { renderTracesMarkdown } from "./lib/traces/analyzer";
+import { HARNESS_NAMES } from "./lib/types";
 import type { HarnessName } from "./lib/types";
 
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
 
-function printHelp(): void {
-  const help = `reins v${VERSION} — Evidence-Driven Harness Engineering CLI
+const harnessFlag = Flag.Literals("harness", ["auto", ...HARNESS_NAMES] as const).pipe(
+  Flag.withDefault("auto" as "auto" | HarnessName),
+  Flag.withDescription("Filter trace source: auto | claude-code | codex | cursor | opencode | antigravity | pi"),
+);
 
-USAGE:
-  reins <command> [options]
+const dirFlag = Flag.String("dir").pipe(
+  Flag.optional,
+  Flag.withDescription("Override trace directory instead of default harness session paths"),
+);
 
-COMMANDS:
-  doctor [path]       Check lean AGENTS.md links/parity, enforceable prose-to-lint rules, hooks, and trace failures
-  traces [path]       Mine local Claude Code & Codex traces for verified fixes, corrections & doc drift
-  recall <query>      Fast local BM25 recall of verified error -> recovery fixes and developer corrections
-  mcp                 Start the zero-dependency MCP stdio server (reins_recall_fix, reins_doctor)
-  init [path]         Scaffold a lean AGENTS.md (<40 lines) and CLAUDE.md symlink
-  help                Show this help message
+const cacheFlag = Flag.String("cache").pipe(
+  Flag.optional,
+  Flag.withDescription("Override local trace cache path (default: ~/.reins/trace-index.json)"),
+);
 
-OPTIONS:
-  --no-traces         Skip local trace scanning in 'doctor' (recommended for CI)
-  --all               Scan/recall across all indexed repositories instead of just [path]
-  --limit <n>         Max trace files to scan (default: 200) or recall hits (default: 5)
-  --harness <name>    Filter trace source: auto | claude-code | codex (default: auto)
-  --dir <path>        Override trace directory instead of ~/.claude and ~/.codex
-  --cache <path>      Override local trace cache path (default: ~/.reins/trace-index.json)
-  --format <fmt>      Output format for 'traces': json | markdown (default: json)
-  --as-skill <name>   Emit 'traces' output as a YAML-frontmatter SKILL.md
-  -o, --out <file>    Write 'traces' output to a file
-  --kind <k>          Recall filter: all | fixes | corrections | precedents (default: all)
-  --path <dir>        Scope 'recall' or 'mcp' to a specific repo and its worktrees
-  --sync              Force trace index refresh during 'recall'
-  --name <name>       Project name for 'init'
-  --force             Overwrite existing files during 'init'
-  --no-claude-link    Skip creating CLAUDE.md -> AGENTS.md symlink during 'init'
+const limitFlag = (fallback: number, desc: string) =>
+  Flag.Int("limit").pipe(Flag.withDefault(fallback), Flag.withDescription(desc));
 
-EXAMPLES:
-  reins doctor .                        # Full check: instructions + hooks + local traces
-  reins doctor . --no-traces            # Deterministic static CI check
-  reins traces .                        # Harvest verified recurring fixes for this repo + worktrees
-  reins traces . --as-skill repo-ops    # Export verified runbook as SKILL.md
-  reins recall "Cannot find module"     # Recall a working fix from prior sessions
-  reins mcp                             # Expose live recall & doctor over MCP stdio
-  reins init .                          # Create a concise AGENTS.md + CLAUDE.md symlink
-`;
-  console.log(help);
-}
+const optionalText = (name: string) => Flag.String(name).pipe(Flag.optional, Flag.map(Option.getOrUndefined));
 
-function parseHarness(val: string | undefined): "auto" | HarnessName {
-  if (val === "claude-code" || val === "codex" || val === "auto") return val;
-  return "auto";
-}
-
-function getPositionalPath(args: string[], startIndex = 1): string {
-  const candidate = args[startIndex];
-  if (!candidate || candidate.startsWith("-")) return ".";
-  return candidate;
-}
-
-function main(): void {
-  const args = process.argv.slice(2);
-  const command = args[0];
-
-  if (!command || command === "help" || command === "--help" || command === "-h") {
-    printHelp();
-    process.exit(0);
-  }
-
-  if (command === "--version" || command === "-v") {
-    console.log(`reins ${VERSION}`);
-    process.exit(0);
-  }
-
-  const hasFlag = (flag: string): boolean => args.includes(flag);
-  const getFlag = (flag: string, shortFlag?: string): string | undefined => {
-    const idx = args.indexOf(flag);
-    if (idx !== -1 && idx + 1 < args.length) return args[idx + 1];
-    if (shortFlag) {
-      const sIdx = args.indexOf(shortFlag);
-      if (sIdx !== -1 && sIdx + 1 < args.length) return args[sIdx + 1];
-    }
-    return undefined;
-  };
-  const getIntFlag = (flag: string, fallback: number): number => {
-    const raw = getFlag(flag);
-    if (!raw) return fallback;
-    const parsed = Number.parseInt(raw, 10);
-    return Number.isNaN(parsed) || parsed <= 0 ? fallback : parsed;
-  };
-
-  switch (command) {
-    case "init": {
-      runInit({
-        path: getPositionalPath(args, 1),
-        name: getFlag("--name"),
-        force: hasFlag("--force"),
-        symlinkClaude: !hasFlag("--no-claude-link"),
+const initCommand = Command.make(
+  "init",
+  {
+    path: Argument.String("path").pipe(Argument.withDefault("."), Argument.withDescription("Target repository path")),
+    name: Flag.String("name").pipe(Flag.optional, Flag.withDescription("Project name for AGENTS.md")),
+    force: Flag.Boolean("force").pipe(Flag.withDefault(false), Flag.withDescription("Overwrite existing files")),
+    noClaudeLink: Flag.Boolean("no-claude-link").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Skip creating CLAUDE.md -> AGENTS.md symlink"),
+    ),
+  },
+  ({ path, name, force, noClaudeLink }) =>
+    Effect.gen(function* () {
+      const engine = yield* HarnessEngine;
+      const result = yield* engine.init({
+        path,
+        name: Option.getOrUndefined(name),
+        force,
+        symlinkClaude: !noClaudeLink,
       });
-      break;
-    }
-    case "doctor": {
-      runDoctor({
-        path: getPositionalPath(args, 1),
-        traces: !hasFlag("--no-traces"),
-        limit: getIntFlag("--limit", 200),
-        harness: parseHarness(getFlag("--harness")),
-        traceDir: getFlag("--dir"),
-        cachePath: getFlag("--cache"),
+      console.log(JSON.stringify(result, null, 2));
+    }),
+).pipe(Command.withDescription("init [path] — Scaffold a lean AGENTS.md (<40 lines) and CLAUDE.md symlink"));
+
+const doctorCommand = Command.make(
+  "doctor",
+  {
+    path: Argument.String("path").pipe(Argument.withDefault("."), Argument.withDescription("Target repository path")),
+    noTraces: Flag.Boolean("no-traces").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Skip local trace scanning (recommended for CI)"),
+    ),
+    suppressionsPath: optionalText("suppressions"),
+    limit: limitFlag(200, "Max trace files to scan (default: 200)"),
+    harness: harnessFlag,
+    dir: dirFlag,
+    cache: cacheFlag,
+  },
+  ({ path, noTraces, limit, harness, dir, cache, suppressionsPath }) =>
+    Effect.gen(function* () {
+      const engine = yield* HarnessEngine;
+      const report = yield* engine.doctor({
+        path,
+        traces: !noTraces,
+        suppressionsPath,
+        limit: limit > 0 ? limit : 200,
+        harness,
+        traceDir: Option.getOrUndefined(dir),
+        cachePath: Option.getOrUndefined(cache),
       });
-      break;
-    }
-    case "traces": {
-      const formatRaw = getFlag("--format");
-      const format = formatRaw === "markdown" ? "markdown" : "json";
-      runTraces({
-        path: getPositionalPath(args, 1),
-        all: hasFlag("--all"),
-        limit: getIntFlag("--limit", 200),
-        maxItems: getIntFlag("--max-items", 12),
-        harness: parseHarness(getFlag("--harness")),
-        traceDir: getFlag("--dir"),
-        cachePath: getFlag("--cache"),
+      console.log(JSON.stringify(report, null, 2));
+    }),
+).pipe(
+  Command.withDescription(
+    "doctor [path] — Check lean AGENTS.md links/parity, prose-to-lint rules, hooks, dead skills, retry loops & traces",
+  ),
+);
+
+const tracesCommand = Command.make(
+  "traces",
+  {
+    path: Argument.String("path").pipe(Argument.withDefault("."), Argument.withDescription("Target repository path")),
+    all: Flag.Boolean("all").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Scan across all indexed repositories instead of just [path]"),
+    ),
+    suppressionsPath: optionalText("suppressions"),
+    limit: limitFlag(200, "Max trace files to scan (default: 200)"),
+    maxItems: Flag.Int("max-items").pipe(
+      Flag.withDefault(12),
+      Flag.withDescription("Max ranked items per category (default: 12)"),
+    ),
+    harness: harnessFlag,
+    dir: dirFlag,
+    cache: cacheFlag,
+    format: Flag.Literals("format", ["json", "markdown"] as const).pipe(
+      Flag.withDefault("json" as "json" | "markdown"),
+      Flag.withDescription("Output format: json | markdown"),
+    ),
+    asSkill: Flag.String("as-skill").pipe(
+      Flag.optional,
+      Flag.withDescription("Emit output as a YAML-frontmatter SKILL.md"),
+    ),
+    out: Flag.String("out").pipe(
+      Flag.withAlias("o"),
+      Flag.optional,
+      Flag.withDescription("Write output to a file"),
+    ),
+    sync: Flag.Boolean("sync").pipe(Flag.withDefault(false), Flag.withDescription("Force trace index refresh")),
+    deep: Flag.Boolean("deep").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription(
+        "Opt-in Raven-1 semantic audit for detours, intent_match & alignment_alerts (requires --dry-run or --allow-external)",
+      ),
+    ),
+    fullPreview: Flag.Boolean("full-preview").pipe(Flag.withDefault(false), Flag.withDescription("Show every scrubbed turn in the local --deep --dry-run preview")),
+    dryRun: Flag.Boolean("dry-run").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Preview strictly scrubbed '--deep' payloads locally with zero network calls"),
+    ),
+    allowExternal: Flag.Boolean("allow-external").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Explicit consent to send scrubbed '--deep' summaries to OpenRouter"),
+    ),
+    deepLimit: Flag.Int("deep-limit").pipe(
+      Flag.withDefault(5),
+      Flag.withDescription("Max sessions for '--deep' analysis (default: 5, max: 25)"),
+    ),
+    model: Flag.String("model").pipe(
+      Flag.optional,
+      Flag.withDescription("OpenRouter model for '--deep' (default: langchain/raven-1)"),
+    ),
+  },
+  ({
+    path,
+    all,
+    limit,
+    maxItems,
+    suppressionsPath,
+    harness,
+    dir,
+    cache,
+    format,
+    asSkill,
+    out,
+    sync,
+    deep,
+    dryRun,
+    fullPreview,
+    allowExternal,
+    deepLimit,
+    model,
+  }) =>
+    Effect.gen(function* () {
+      const engine = yield* HarnessEngine;
+      const skillName = Option.getOrUndefined(asSkill);
+      const outFile = Option.getOrUndefined(out);
+
+      const report = yield* engine.traces({
+        path,
+        all,
+        limit: limit > 0 ? limit : 200,
+        suppressionsPath,
+        maxItems: maxItems > 0 ? maxItems : 12,
+        harness,
+        traceDir: Option.getOrUndefined(dir),
+        cachePath: Option.getOrUndefined(cache),
         format,
-        asSkill: getFlag("--as-skill"),
-        out: getFlag("--out", "-o"),
-        forceSync: hasFlag("--sync"),
+        asSkill: skillName,
+        out: outFile,
+        forceSync: sync,
+        deep,
+        dryRun,
+        fullPreview,
+        allowExternal,
+        deepLimit: deepLimit > 0 ? deepLimit : 5,
+        model: Option.getOrUndefined(model),
       });
-      break;
-    }
-    case "recall": {
-      const query = args[1];
-      if (!query || query.startsWith("-")) {
-        console.error(JSON.stringify({ error: 'Missing query. Usage: reins recall "<error or topic>"' }));
-        process.exit(1);
+
+      const useMarkdown = format === "markdown" || Boolean(skillName);
+      if (useMarkdown) {
+        const md = renderTracesMarkdown(report, skillName);
+        if (outFile) {
+          const written = yield* engine.writeOutput(outFile, md);
+          console.log(
+            JSON.stringify(
+              {
+                command: "traces",
+                schema_version: report.schema_version,
+                written,
+                sessions_matched: report.sessions_matched,
+                verified_recoveries: report.verified_recoveries,
+                doc_drift_alerts: report.doc_drift_alerts.length,
+                unused_skills: report.unused_skills.length,
+                retry_loops: report.retry_loops.length,
+              },
+              null,
+              2,
+            ),
+          );
+          return;
+        }
+        console.log(md);
+        return;
       }
-      const kindRaw = getFlag("--kind");
-      const kind = kindRaw === "fixes" || kindRaw === "corrections" || kindRaw === "precedents" ? kindRaw : "all";
-      runRecall({
+
+      const serialized = JSON.stringify(report, null, 2);
+      if (outFile) {
+        yield* engine.writeOutput(outFile, serialized);
+      }
+      console.log(serialized);
+    }),
+).pipe(
+  Command.withDescription(
+    "traces [path] — Mine local 6-harness traces (Claude Code, Codex, Cursor, OpenCode, Antigravity, Pi) for fixes, corrections, read_hotspots, deceptive_completions & model_shift",
+  ),
+);
+
+const recallCommand = Command.make(
+  "recall",
+  {
+    query: Argument.String("query").pipe(Argument.withDescription("Error message, topic, or command to recall")),
+    path: Flag.String("path").pipe(
+      Flag.optional,
+      Flag.withDescription("Scope recall to a specific repo and its worktrees"),
+    ),
+    all: Flag.Boolean("all").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Recall across all indexed repositories"),
+    ),
+    kind: Flag.Literals("kind", ["all", "fixes", "corrections", "precedents"] as const).pipe(
+      Flag.withDefault("all" as "all" | "fixes" | "corrections" | "precedents"),
+      Flag.withDescription("Recall filter: all | fixes | corrections | precedents"),
+    ),
+    limit: limitFlag(5, "Max recall hits to return (default: 5)"),
+    dir: dirFlag,
+    cache: cacheFlag,
+    harness: harnessFlag,
+    sync: Flag.Boolean("sync").pipe(Flag.withDefault(false), Flag.withDescription("Force trace index refresh")),
+  },
+  ({ query, path, all, kind, limit, dir, cache, harness, sync }) =>
+    Effect.gen(function* () {
+      const engine = yield* HarnessEngine;
+      const repoPath = Option.getOrUndefined(path);
+      const report = yield* engine.recall({
         query,
-        path: getFlag("--path"),
-        all: hasFlag("--all") || !getFlag("--path"),
+        path: repoPath,
+        all: all || !repoPath,
         kind,
-        limit: getIntFlag("--limit", 5),
-        traceDir: getFlag("--dir"),
-        cachePath: getFlag("--cache"),
-        harness: parseHarness(getFlag("--harness")),
-        sync: hasFlag("--sync"),
+        limit: limit > 0 ? limit : 5,
+        traceDir: Option.getOrUndefined(dir),
+        cachePath: Option.getOrUndefined(cache),
+        harness,
+        sync,
       });
-      break;
-    }
-    case "mcp": {
+      console.log(JSON.stringify(report, null, 2));
+    }),
+).pipe(
+  Command.withDescription(
+    "recall <query> — Fast local BM25 recall of verified error -> recovery fixes and developer corrections",
+  ),
+);
+
+const repoPath = Argument.String("path").pipe(Argument.withDefault("."));
+const ruleFlag = Flag.Literals("rule", PROOF_RULE_KINDS).pipe(Flag.optional);
+const evidenceFlags = {
+  all: Flag.Boolean("all").pipe(Flag.withDefault(false), Flag.withDescription("Include traces from all projects")),
+  harness: harnessFlag,
+  traceDir: optionalText("dir"),
+  cachePath: optionalText("cache"),
+  limit: limitFlag(200, "Maximum trace files per harness"),
+};
+
+const proveCommand = Command.make("prove", { path: repoPath, rule: ruleFlag }, ({ path, rule }) =>
+  Effect.gen(function* () {
+    const engine = yield* HarnessEngine;
+    const report = yield* engine.prove({ path, rule: Option.getOrUndefined(rule) });
+    console.log(JSON.stringify(report, null, 2));
+  }),
+).pipe(Command.withDescription("prove [path] — Test detected rules on violating and compliant fixtures"));
+
+const interventionsCommand = Command.make("interventions", {
+  ...evidenceFlags,
+  path: Flag.String("path").pipe(Flag.withDefault(".")),
+  action: Flag.Literals("action", ACTIONS).pipe(Flag.withDefault("list" as const)),
+  kind: Flag.Literals("kind", [...FINDINGS, "read-hotspot"] as const).pipe(Flag.optional),
+  scope: Flag.Literals("scope", ["repo", "harness", "machine", "global"] as const).pipe(Flag.withDefault("repo" as const)),
+  ledgerPath: optionalText("ledger"),
+  suppressionsPath: optionalText("suppressions"),
+  id: optionalText("id"),
+  rule: ruleFlag,
+  target: optionalText("target").pipe(Flag.withDescription("Intervention destination or exact suppression key")),
+  signature: optionalText("signature"),
+  title: optionalText("title"),
+  ref: optionalText("ref"),
+  rollbackRef: optionalText("rollback-ref"),
+  reason: optionalText("reason"),
+  expiresAt: optionalText("expires-at"),
+}, ({ rule, kind, ...options }) =>
+  Effect.gen(function* () {
+    const engine = yield* HarnessEngine;
+    const result = yield* engine.interventions({ ...options, rule: Option.getOrUndefined(rule), kind: Option.getOrUndefined(kind) });
+    console.log(JSON.stringify(result, null, 2));
+  }),
+).pipe(Command.withDescription("Manage versioned interventions and reversible suppressions"));
+
+const replayFlags = { ...evidenceFlags, path: repoPath, casesDir: optionalText("cases-dir") };
+const replayCommand = Command.make("replay").pipe(
+  Command.withDescription("Extract and replay scrubbed offline regression cases"),
+  Command.withSubcommands([
+    Command.make("extract", replayFlags, (options) => Effect.gen(function* () {
+      const engine = yield* HarnessEngine;
+      const result = yield* engine.replay({ ...options, action: "extract" });
+      console.log(JSON.stringify(result, null, 2));
+    })).pipe(Command.withDescription("Save a snapshot of regression cases")),
+    Command.make("run", {
+      ...replayFlags, baselineConfig: optionalText("baseline-config"), candidateConfig: optionalText("candidate-config"),
+    }, (options) => Effect.gen(function* () {
+      const engine = yield* HarnessEngine;
+      const result = yield* engine.replay({ ...options, action: "run" });
+      console.log(JSON.stringify(result, null, 2));
+    })).pipe(Command.withDescription("Run the suite or compare two trusted linter configs")),
+  ]),
+);
+
+const mcpCommand = Command.make(
+  "mcp",
+  {
+    cache: cacheFlag,
+    dir: dirFlag,
+    path: Flag.String("path").pipe(Flag.optional, Flag.withDescription("Default repository path for MCP tool calls")),
+  },
+  ({ cache, dir, path }) =>
+    Effect.sync(() => {
       runMcpServer({
-        cachePath: getFlag("--cache"),
-        traceDir: getFlag("--dir"),
-        defaultPath: getFlag("--path"),
+        cachePath: Option.getOrUndefined(cache),
+        traceDir: Option.getOrUndefined(dir),
+        defaultPath: Option.getOrUndefined(path),
       });
-      break;
+    }),
+).pipe(
+  Command.withDescription(
+    "mcp — Start the Effect-powered MCP stdio server (reins_recall_fix, reins_recall_corrections, reins_doctor, reins_intelligence, reins_prove)",
+  ),
+);
+
+const rootCommand = Command.make("reins").pipe(
+  Command.withDescription(
+    `reins v${VERSION} — Evidence-Driven Harness Engineering CLI (doctor [path], traces [path], recall <query>, prove [path], interventions, replay, mcp, init [path])`,
+  ),
+  Command.withSubcommands([doctorCommand, tracesCommand, recallCommand, proveCommand, interventionsCommand, replayCommand, mcpCommand, initCommand]),
+);
+
+function formatCliError(error: unknown): string {
+  if (CliError.isCliError(error)) {
+    if (error._tag === "ShowHelp" && error.errors.length > 0) {
+      return formatCliError(error.errors[0]);
     }
-    default:
-      console.error(JSON.stringify({ error: `Unknown command: ${command}`, hint: "Run 'reins help'" }));
-      process.exit(1);
+    if (error._tag === "UnknownSubcommand") {
+      return `Unknown command: ${error.subcommand}`;
+    }
+    if (error._tag === "UnexpectedArgument") {
+      return `Unknown command: ${error.message}`;
+    }
+    return error.message;
   }
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return String(error);
 }
 
-main();
+if (process.argv[2] === "help" && process.argv.length === 3) {
+  process.argv[2] = "--help";
+}
+
+const program = Command.run(rootCommand, {
+  version: VERSION,
+  renderErrors: false,
+}).pipe(
+  Effect.catch((error) =>
+    Effect.sync(() => {
+      if (CliError.isCliError(error) && error._tag === "ShowHelp" && error.errors.length === 0) {
+        return;
+      }
+      console.error(JSON.stringify({ error: formatCliError(error), hint: "Run 'reins --help'" }));
+      process.exitCode = 1;
+    }),
+  ),
+  Effect.catchDefect((defect) =>
+    Effect.sync(() => {
+      console.error(JSON.stringify({ error: formatCliError(defect), hint: "Run 'reins --help'" }));
+      process.exitCode = 1;
+    }),
+  ),
+);
+
+const MainLayer = Layer.mergeAll(NodeServices.layer, ReinsLiveLayer);
+
+NodeRuntime.runMain(program.pipe(Effect.provide(MainLayer)), {
+  disableErrorReporting: true,
+});
