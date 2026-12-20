@@ -5,139 +5,198 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Effect 4](https://img.shields.io/badge/Effect-4-blue.svg)](https://www.npmjs.com/package/reins-cli)
 
-**Evidence-driven harness engineering for coding agents.**
+**The closed-loop harness intelligence layer for coding agents.**
 
-Stop putting deterministic rules in `AGENTS.md` prose—and stop guessing what your agents actually fail on. Reins audits your repo for **enforceable or duplicate prose that belongs in a lint rule or hook**, checks **lean `AGENTS.md` links & mechanical back-pressure**, and **mines your real local Claude Code, Codex, Cursor, OpenCode, Antigravity & Pi traces** to surface verified recurring failures and route each one to the highest deterministic fix.
+Stop piling fragile rules into `AGENTS.md`—and stop guessing why your agents get stuck in retry loops, claim broken tests passed, reread the same files, or ignore installed skills.
 
----
+**Reins** passively mines your real local session logs across **6 coding-agent harnesses** (**Claude Code, Codex, Cursor, OpenCode, Antigravity & Pi**), turns recurring failures into **proven** repository safeguards (lint rules, hooks, skill prunes, and live recall), deletes the redundant prose, and measures longitudinally whether the failure actually stopped.
 
-The CLI bundles Effect 4 and `@effect/platform-node` and runs on Node.js or Bun. Development checks use the Cloudflare Oxlint preset.
-
-## Why Reins v2?
-
-Early harness-engineering checklists pushed heavy static doc trees (`docs/design-docs/`, `docs/product-specs/`, `<!-- Verified: DATE -->` headers, 0–24 maturity scorecards). Modern frontier models navigate codebases on their own—bloated static prose adds ~20% token drag without helping.
-
-And if a rule *can* be enforced deterministically (a type, a lint rule whose error message names the replacement, a check script, or a hook), leaving it as prose in `AGENTS.md` is a symptom, not a fix.
-
-Reins v2 cuts the boilerplate and combines two high-signal loops:
-
-1. **Static hygiene & prose-to-lint auditing (`reins doctor`)**
-   - Lean `AGENTS.md` checks (broken local links, word/line budget, `CLAUDE.md` symlink/copy parity).
-   - **Prose-to-lint audit** (`prose.enforceable.*`, `prose.duplicate-enforced`): scans `AGENTS.md`, `CLAUDE.md`, and `.claude/rules/` / `.cursor/rules/` / `.opencode/rules/` line-by-line to flag mechanically enforceable prose (import bans, `any`/`console.log`/export/formatting rules, secret/destructive-command bans) and duplicate prose restating rules already active in `biome.json` / `oxlint` / `eslint` / `ruff` / hooks.
-   - Mechanical enforcement checks (linter config, fast local test + typecheck back-pressure, Claude/Cursor/Gemini/git lifecycle hooks, CI gates, MCP server bloat >10).
-2. **Trace-driven harness mining & pruning (`reins traces`, `reins doctor`, `reins recall`, `reins mcp`)**
-   - Scans your real local traces across **6 coding-agent harnesses** — **Claude Code** (`~/.claude/projects`), **Codex** (`~/.codex/sessions` + `archived_sessions`), **Cursor** (`~/.cursor/projects/*/agent-transcripts`), **OpenCode** (`~/.local/share/opencode/opencode.db` SQLite + legacy `storage/`), **Antigravity** (`~/.gemini/antigravity/brain` + T3 ACP transcripts), and **Pi** (`~/.pi/agent/sessions`) — automatically rolling up T3 Code, Codex, Cursor, Conductor, Superset, and Claude worktrees to the canonical repo.
-   - Filters fluff/harness noise, collapses 5-minute retry bursts, requires confirmed recovery evidence, and promotes only `verified` (≥2 independent sessions with the same fix) findings.
-   - **Always-on offline pruning checks ($0, 100% local, review-only):**
-     - **Unused installed skills** (`traces.unused-skill`): flags repo-local `SKILL.md` skills with `0` invocations across `>= 5` matched sessions.
-     - **Retry loops** (`traces.retry-loop`): detects `>= 3` repeated failures of the same tool/error signature inside a session—even when the agent never recovers cleanly.
-     - **Skill adverse associations** (`traces.skill-association`): flags skills correlated with significantly higher retry-loop or `git revert`/`git restore`/`git reset --hard` rollback rates vs. unexposed sessions.
-   - **Opt-in semantic audit (`reins traces . --deep`):** backed by LangChain's Raven-1 (`langchain/raven-1` via OpenRouter `/api/v1/decisions`) to catch **silent obsolete-skill ceremony detours** and `intent_match` gaps. Hard-gated behind strict PII/code/path scrubbing (`--deep --dry-run` local preview), explicit `--allow-external` consent, and independent local verification of every cited turn offset.
-   - Flags **static-doc drift** (commands documented in `AGENTS.md`/`README.md` that failed or were overridden in real runs) and routes every recurring failure along a strict structural ladder:
-     1. **`lint-or-type`** — enforce via type constraint or lint rule whose error message names the replacement; prove it fails on a violation, then delete any prose
-     2. **`hook-or-script`** — enforce repeatable build/codegen prerequisites mechanically in the check script or a `PreToolUse`/`PostToolUse`/git hook
-     3. **`agents-md`** — 1 concise line *only* for irreducible judgment calls (deleted once structurally enforced)
-     4. **`local-recall`** — keep machine/network quirks (e.g. `git -c http.postBuffer=...`) out of `AGENTS.md` entirely and serve them live via `reins recall` or `reins mcp`
+- **100% local & `$0` by default** — zero cloud lock-in, zero per-turn memory tax, zero external uploads without explicit opt-in.
+- **Cross-harness, repo-durable** — improvements live in your repo's types, linters, hooks, and skills so *every* model and harness benefits permanently.
+- **Fast native CLI + 5-tool MCP server** — bundled Effect 4 + `@effect/platform-node` runtime for Node.js and Bun; deterministic JSON output built for both humans and coding agents.
 
 ---
 
+## The Closed Loop
 
-## Reviewing trace signals
+```text
+  Work across 6 harnesses (Claude Code · Codex · Cursor · OpenCode · Antigravity · Pi)
+          │
+          ▼  reins traces . / reins doctor .   ($0 offline, passive ingestion)
+  1. OBSERVE  — recurring error→fix arcs, retry loops, dead/adverse skills,
+                read-thrash hotspots, correction spirals, doc drift, enforceable prose
+          │
+          ▼  reins prove . / reins_prove MCP   (isolated temp fixtures)
+  2. PROVE    — run your repo's actual linter/hooks on violating & compliant fixtures
+                before deleting redundant AGENTS.md prose
+          │
+          ▼  reins interventions               (versioned .reins/interventions.json)
+  3. MEASURE  — track denominator adherence (violations / opportunities by harness & model)
+                before vs. after activation, with safe retirement & rollback
+          │
+          ▼  reins replay extract & run        (scrubbed portable regression cases)
+  4. REPLAY   — compare baseline vs. candidate linter configs (promote / reject / neutral)
+          │
+          ▼  reins recall / reins mcp          (21-day time-decayed BM25 + 5 MCP tools)
+  5. RECALL   — serve verified working fixes to live agents before they burn turns guessing
+```
 
-Use `read_hotspots` to find files reread across sessions. Check whether edits or missing context explain the reads. Inspect `correction_spirals` for repeated steering on unresolved work. A `deceptive_completions` entry marks a verification claim with missing or contradictory tool evidence. Check the transcript before drawing conclusions about intent.
+---
 
-Compare `model_shift` rates alongside session counts and telemetry coverage. Task mix can differ by model. The optional live deep audit reports `alignment_alerts` only when a head reaches its CV-calibrated threshold (`0.45` for deceptive completion, `0.25` for unauthorized action) and a cited span matches the scrubbed transcript. Use `--deep --dry-run` for local payload inspection.
+## Why Reins?
 
-## Quick start
+Bloated `AGENTS.md` files add ~20% token drag without reliably stopping mistakes. And if a rule *can* be enforced deterministically (a type constraint, a lint rule whose diagnostic names the replacement, or a hook), leaving it as prose is a symptom, not a fix.
 
-### 1. Run `doctor` on any repo
+| Approach | What it does | What's missing | How Reins closes the gap |
+| :--- | :--- | :--- | :--- |
+| **Static instruction linters** | Checks `AGENTS.md` / skill syntax | Blind to what your agents actually fail on in real sessions | Grounds every recommendation in real 6-harness session history |
+| **Per-turn memory MCPs** | Asks the agent to call `remember()` every turn | Adds tool-call ceremony & forgets across models/repos | **100% passive ingestion** of existing traces + 21-day decayed recall |
+| **Single-runtime self-improving harnesses** | Adapts one proprietary agent's internal prompt | Requires switching runtimes; lessons stay trapped in one agent | Hardens the **repository itself** across all 6 harnesses you already use |
+| **Cloud trace platforms** | Uploads raw traces for LLM scoring | Privacy risk, subscription cost, no local repo enforcement | Local `$0` deterministic core + strict scrubbed opt-in `--deep` audit |
+
+---
+
+## Supported Harnesses (All 6 Out of the Box)
+
+| Harness | Local trace source (`reins traces`) | Repo config & skills (`reins doctor`) |
+| :--- | :--- | :--- |
+| **Claude Code** | `~/.claude/projects/**/*.jsonl(.zst)` + `.claude/worktrees/` rollup | `CLAUDE.md`, `.claude/settings.json` hooks, `.claude/mcp.json`, `.claude/rules/`, `.claude/skills/` |
+| **OpenAI Codex** | `~/.codex/sessions` + `archived_sessions` (`.jsonl` & `.jsonl.zst`), JS-repl unwrapping, `~/.codex/worktrees/` | `AGENTS.md`, `.codex/skills/` |
+| **Cursor** | `~/.cursor/projects/*/agent-transcripts/**/*.jsonl(.zst)` + `.cursor/worktrees/` | `.cursor/hooks.json`, `.cursor/mcp.json`, `.cursor/rules/`, `.cursor/skills/` |
+| **OpenCode** | `~/.local/share/opencode/opencode.db` (zero-dep `bun:sqlite` / `node:sqlite`) + legacy `storage/` JSON | `opencode.json` / `.opencode/opencode.json` MCP, `.opencode/rules/`, `.opencode/skills/` |
+| **Antigravity** | `~/.gemini/antigravity/brain` + T3 ACP `transcript.jsonl` | `.gemini/settings.json` hooks & MCP, `.gemini/skills/`, `.agent/skills/` |
+| **Pi** | `~/.pi/agent/sessions/**/*.jsonl(.zst)` | `.pi/skills/`, `.pi/agent/skills/` |
+
+*Worktrees from **T3 Code**, **Conductor**, **Superset**, **Codex**, **Cursor**, and **Claude Code** automatically roll up to the canonical repository.*
+
+---
+
+## 30-Second Quickstart
+
+### 1. Audit your repo + mine real failures
 
 ```bash
-# Full check: lean instructions + prose-to-lint audit + hooks/back-pressure + local traces
+# Full check: lean AGENTS.md + prose-to-lint audit + hooks/CI + 6-harness trace signals
 npx reins-cli@latest doctor .
 
-# Deterministic static check for CI (skips local trace scanning)
+# Deterministic static check for CI (skips local traces)
 npx reins-cli@latest doctor . --no-traces
-```
 
-### 2. Mine real recurring fixes from your agent traces
-
-```bash
-# Repo-scoped JSON report (rolls up all worktrees for this repo)
+# Deep repo-scoped trace report across all 6 harnesses (or --all across every local repo)
 npx reins-cli@latest traces .
-
-# Preview strictly scrubbed trace payloads locally before any external call
-npx reins-cli@latest traces . --deep --dry-run
-
-# Opt-in Raven-1 semantic audit for silent skill detours & intent_match (requires OPENROUTER_API_KEY)
-npx reins-cli@latest traces . --deep --allow-external
-
-# Export verified recurring fixes as a Markdown runbook or SKILL.md
-npx reins-cli@latest traces . --as-skill repo-ops -o .claude/skills/repo-ops/SKILL.md
-
-# Scan across all local repos
-npx reins-cli@latest traces --all
+npx reins-cli@latest traces --all --harness opencode
 ```
 
-### 3. Live error → fix recall (CLI or MCP)
+### 2. Prove enforcement before deleting prose
+
+Reins inspects active rules in **Oxlint** (including `@cloudflare/oxlint-config`), **ESLint**, **Biome**, **Ruff**, and hooks—then runs isolated temporary violating and compliant fixtures to **executably prove** the rule works:
 
 ```bash
-# Sub-50ms local BM25 recall across indexed traces
-npx reins-cli@latest recall "Cannot find module './mcp-connection.cjs'"
-
-# Expose live recall & doctor over MCP JSON-RPC 2.0 stdio
-npx reins-cli@latest mcp
-```
-
-### 4. Prove enforcement and measure a change
-
-Run these commands in a trusted checkout. Proof runs the local linter against temporary violating and compliant files. Check both exits and the named diagnostic before deleting prose. A detected rule with a missing executable remains unproven.
-
-```bash
+npx reins-cli@latest prove .
 npx reins-cli@latest prove . --rule no-explicit-any
+```
+
+### 3. Track interventions, measure impact & replay regressions
+
+```bash
+# Propose a versioned intervention from the top recurring finding (captures denominator baseline)
 npx reins-cli@latest interventions --action propose --path .
-# Use the returned intervention ID and choose a rule that addresses the finding.
+
+# Attach executable proof and record activation with a rollback reference
 npx reins-cli@latest interventions --action verify --id "$ID" --rule no-explicit-any
 npx reins-cli@latest interventions --action activate --id "$ID" --ref oxlint.config.ts --rollback-ref "$PREVIOUS"
-# After collecting new sessions
+
+# After new sessions, measure violations/opportunities per harness & model (helped / regressed / neutral)
 npx reins-cli@latest interventions --action measure --id "$ID"
+
+# Suppress an intentional exception without deleting trace history
+npx reins-cli@latest interventions --action suppress --kind unused-skill --target demo --reason "Seasonal"
+
+# Extract scrubbed regression cases and differentially compare baseline vs. candidate configs
 npx reins-cli@latest replay extract .
 npx reins-cli@latest replay run . --baseline-config old.json --candidate-config oxlint.config.ts
 ```
 
-Proposals capture the top recurring finding and its baseline. Use `--signature` and `--title` for a specific finding. Compare violations per opportunity and inspect the harness breakdown before interpreting a change. Activation, retirement and rollback record decisions in the ledger. Apply or revert the actual config separately. Suppress an expected finding with `interventions --action suppress --kind unused-skill --target demo --reason "Seasonal"` and restore it with `--action unsuppress --id "$SUPPRESSION_ID"`. Trace history stays intact.
+> Local ledgers, suppressions, and replay snapshots live under `.reins/` (keep private artifacts out of version control). Replay never executes arbitrary commands copied from traces; any regression rejects promotion.
 
-The local ledger, suppressions and replay snapshots live under `.reins/`. Keep private data out of version control. Use `--all` for cross-project evidence and `--limit` to bound files per harness in interventions and replay. Replay never runs commands copied from traces. A regression rejects the candidate, a gain without regressions promotes it, and no change is neutral.
-
-BM25 recall gives recent evidence a small boost with a 21-day half-life. Inspect every prepared turn locally with `traces . --deep --dry-run --full-preview`. Start `mcp --path .` in a trusted checkout for five tools including `reins_prove`. The default `reins_intelligence` response includes active interventions and detected enforcement capabilities.
-
-### 5. Bootstrap a minimal `AGENTS.md`
+### 4. Live error → fix recall (CLI + 5-tool MCP)
 
 ```bash
-# Creates a concise (<40 line) AGENTS.md + CLAUDE.md symlink — no bloated docs/ tree
-npx reins-cli@latest init .
+# Sub-50ms local BM25 recall (21-day recency half-life + 1.5x boost for verified fixes)
+npx reins-cli@latest recall "Cannot find module './mcp-connection.cjs'"
+
+# Start the stdio MCP server (5 lean tools: reins_doctor, reins_recall_fix, reins_recall_corrections, reins_intelligence, reins_prove)
+npx reins-cli@latest mcp --path .
 ```
 
-### 6. Install the agent skill
+Add Reins to any MCP-compatible harness (**Claude Code, Codex, Cursor, OpenCode, Antigravity, Pi**):
+
+```json
+{
+  "mcpServers": {
+    "reins": {
+      "command": "npx",
+      "args": ["-y", "reins-cli@latest", "mcp"]
+    }
+  }
+}
+```
+
+### 5. Opt-in semantic audit with Raven-1 (`--deep`)
+
+For silent trajectory issues that leave no shell error (obsolete-skill ceremony detours, `intent_match` gaps, deceptive completions, unauthorized actions):
 
 ```bash
+# 1. Inspect every strictly scrubbed outbound turn locally (0 network calls)
+npx reins-cli@latest traces . --deep --dry-run --full-preview
+
+# 2. Explicitly opt in to run LangChain Raven-1 via OpenRouter (requires OPENROUTER_API_KEY)
+npx reins-cli@latest traces . --deep --allow-external
+```
+
+- Strips emails, IPs, URLs, PEM private keys, JSON/env credentials, fenced code blocks, and proprietary paths before any bytes leave localhost.
+- Reports `alignment_alerts` only when a head clears its 5-fold CV-calibrated threshold (`0.45` deceptive completion, `0.25` unauthorized action) **and** its cited evidence span matches exact local offsets.
+
+### 6. Bootstrap a lean repo & install the Agent Skill
+
+```bash
+# Scaffold a concise (<40 line) AGENTS.md + CLAUDE.md symlink
+npx reins-cli@latest init .
+
+# Export verified recurring fixes as a SKILL.md
+npx reins-cli@latest traces . --as-skill repo-ops -o .claude/skills/repo-ops/SKILL.md
+
+# Install the companion skill so coding agents run the full Reins loop automatically
 npx skills add WellDunDun/reins
 ```
 
-The companion skill includes `Workflows/Enforce.md` to walk agents through turning flagged prose and verified trace failures into real lint rules, types, hooks, or tests—proving each check fails on a violation, then deleting the replaced prose.
+---
+
+## Structural Enforcement Ladder
+
+Reins routes every verified finding (`≥ 2` independent sessions outside a 5-minute retry burst) to the highest deterministic tier:
+
+1. **`lint-or-type`** *(Preferred)* — enforce via type constraint or lint rule whose error message names the replacement; prove it with `reins prove`, then delete the prose.
+2. **`hook-or-script`** — enforce repeatable build/codegen/secret prerequisites mechanically in a check script or lifecycle/git hook.
+3. **`agents-md`** — 1 concise line *only* for irreducible judgment calls (retire once structurally enforced).
+4. **`local-recall`** — keep machine/network quirks out of `AGENTS.md` entirely and serve them live via `reins recall` / `reins mcp`.
 
 ---
 
-## The model
+## Reviewing Trace Signals
+
+- **`read_hotspots`** — files reread redundantly across sessions (check whether edits or missing context explain the thrash).
+- **`correction_spirals`** — repeated user steering on unresolved work.
+- **`deceptive_completions`** — completion claims with missing or contradictory tool evidence (always inspect the transcript before drawing conclusions about intent).
+- **`unused_skills` & `skill_associations`** — repo-local skills with 0 invocations (`≥ 5` sessions) or higher retry-loop/rollback rates (review-only; never auto-deleted).
+- **`model_shift`** — compares error, retry-loop, and rollback rates across model families alongside session counts and telemetry coverage.
+
+---
+
+## Architecture
 
 | Layer | Role | Source of truth |
 | :--- | :--- | :--- |
-| **CLI (`cli/reins`)** | Execution engine: prose-to-lint auditing, instruction hygiene, mechanical checks, trace mining, BM25 recall, and MCP server. Zero runtime deps, deterministic JSON. | [cli/reins/src/index.ts](cli/reins/src/index.ts) |
-| **Skill (`skill/Reins`)** | Control plane: teaches agents when to run `doctor`, `traces`, and `recall`, and how to convert findings into lint rules/hooks and delete dead prose (`Workflows/Enforce.md`). | [skill/Reins/SKILL.md](skill/Reins/SKILL.md) |
-| **Human** | Steering plane: approves which verified findings graduate into repo architecture, lint rules, hooks, or minimal `AGENTS.md` judgment calls. | Repo PRs & reviews |
-
-## The loop
-
-```text
-Work with Claude Code / Codex -> reins doctor . -> Encode structurally (lint/type/hook) -> Prove it fails -> Delete the prose
-```
+| **CLI (`cli/reins`)** | Effect 4 execution engine: 6-harness trace mining, prose-to-lint audit, executable rule proofs, versioned interventions, scrubbed replay, BM25 recall, and 5-tool MCP server. | [cli/reins/src/index.ts](cli/reins/src/index.ts) |
+| **Skill (`skill/Reins`)** | Agent control plane: teaches coding agents when to invoke `doctor`, `traces`, `prove`, `interventions`, `replay`, and `recall`, and how to graduate findings (`Workflows/Enforce.md`). | [skill/Reins/SKILL.md](skill/Reins/SKILL.md) |
+| **Human** | Steering plane: approves which verified findings become permanent lint rules, hooks, or skill prunes. | Repo PRs & reviews |

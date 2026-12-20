@@ -402,6 +402,12 @@ const program = Command.run(rootCommand, {
       process.exitCode = 1;
     }),
   ),
+  Effect.catchDefect((defect) =>
+    Effect.sync(() => {
+      console.error(JSON.stringify({ error: formatCliError(defect), hint: "Run 'reins --help'" }));
+      process.exitCode = 1;
+    }),
+  ),
 );
 
 const MainLayer = Layer.mergeAll(NodeServices.layer, ReinsLiveLayer);

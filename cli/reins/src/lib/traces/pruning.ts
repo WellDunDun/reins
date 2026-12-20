@@ -154,6 +154,15 @@ function isAdverse(ep: TraceEpisode): boolean {
   return (ep.retry_loops?.length ?? 0) > 0 || (ep.rollback_events?.length ?? 0) > 0;
 }
 
+const MANAGED_WORKTREE_RE =
+  /\/(?:Documents\/GitHub|\.t3\/worktrees|\.codex\/worktrees|\.cursor\/worktrees|\.superset\/projects|conductor\/workspaces|\.claude\/worktrees|\.worktrees)\//;
+
+function repoScopeKey(ep: TraceEpisode): string {
+  const proj = ep.project.toLowerCase();
+  const managed = MANAGED_WORKTREE_RE.test(ep.cwd);
+  return JSON.stringify([proj, managed ? "" : ep.cwd.toLowerCase()]);
+}
+
 export function analyzeOfflinePruning(
   rawEpisodes: Array<TraceEpisode>,
   installedSkills: Array<InstalledSkill>,
@@ -197,7 +206,7 @@ export function analyzeOfflinePruning(
 
   const episodesByProject = new Map<string, Array<TraceEpisode>>();
   for (const ep of episodes) {
-    const projKey = ep.project.toLowerCase();
+    const projKey = repoScopeKey(ep);
     const list = episodesByProject.get(projKey);
     if (list) {list.push(ep);}
     else {episodesByProject.set(projKey, [ep]);}
@@ -279,10 +288,7 @@ function modelShift(episodes: Array<TraceEpisode>): ModelShift {
     if (!ep.project || ep.project === "unknown") {continue;}
     // Canonical project names bridge managed worktrees. Avoid combining
     // unrelated local directories with the same basename outside those layouts.
-    const managed =
-      /\/(?:Documents\/GitHub|\.t3\/worktrees|\.codex\/worktrees|conductor\/workspaces|\.claude\/worktrees|\.worktrees)\//.test(
-        ep.cwd,
-      );
+    const managed = MANAGED_WORKTREE_RE.test(ep.cwd);
     const key = JSON.stringify([ep.project, managed ? "" : ep.cwd, line]);
     const group = cohorts.get(key) ?? new Map<string, Array<TraceEpisode>>();
     cohorts.set(key, group);

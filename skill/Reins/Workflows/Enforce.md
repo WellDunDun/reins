@@ -23,9 +23,10 @@ Pick the highest rung that makes the mistake impossible:
 5. **Behavior test:** Add a test covering the real failure mode.
 6. **`AGENTS.md` last (`agents-md`):** Keep only irreducible judgment calls as a single concise line. Never keep machine/transport quirks (`local-recall`) in `AGENTS.md`.
 
-## 3. Prove it fails, then delete the prose
+## 3. Prove it fails, track it, then delete the prose
 
-1. **Verify the new check actually fails on a real violation** (or reproduces the real past mistake from the trace).
-2. Run the repo's full check command locally (`test`, `lint`, `typecheck`).
-3. **Delete the replaced prose line from `AGENTS.md` / `CLAUDE.md` / `.claude/rules/` completely.** Never leave duplicate prose beside an active lint rule or hook.
-4. Re-run `reins doctor .` to confirm the finding is cleared.
+1. **Executably prove the rule works:** Run `reins prove . [--rule <kind>]` (or `reins_prove` MCP) and verify `proven: true` (the violating fixture fails with the named diagnostic and the compliant fixture passes).
+2. **Track the intervention & check regressions:** Record the finding in `.reins/interventions.json` (`propose → verify → activate`) and run `reins replay extract .` / `reins replay run .` when comparing linter configs.
+3. Run the repo's full check command locally (`test`, `lint`, `typecheck`).
+4. **Delete the replaced prose line from `AGENTS.md` / `CLAUDE.md` / `.claude/rules/` / `.cursor/rules/` / `.opencode/rules/` completely.** Never leave duplicate prose beside an active lint rule or hook.
+5. Re-run `reins doctor .` to confirm the finding is cleared, and later run `reins interventions --action measure --id "$ID"` to verify recurrence actually dropped.

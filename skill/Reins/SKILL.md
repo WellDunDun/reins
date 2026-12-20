@@ -1,26 +1,28 @@
 ---
 name: Reins
-description: Evidence-driven harness engineering CLI skill for prose-to-lint auditing, lean AGENTS.md links/parity, mechanical hooks & back-pressure, mining Claude Code, Codex, Cursor, OpenCode, Antigravity & Pi traces for verified recurring fixes, and live error->fix recall.
+description: Closed-loop harness engineering CLI & MCP skill — prose-to-lint auditing, executable rule proofs (reins prove), 6-harness trace mining (Claude Code, Codex, Cursor, OpenCode, Antigravity, Pi), versioned interventions with denominator adherence, scrubbed failure replay, and live error->fix recall.
 ---
 
-# Reins v2
+# Reins
 
-Use the Reins CLI to keep a repository's agent harness lean, mechanically enforced, and grounded in real session traces.
+Use the Reins CLI (or MCP server) to turn recurring coding-agent failures across **Claude Code, Codex, Cursor, OpenCode, Antigravity, and Pi** into **proven, measurable repository safeguards**—and delete redundant prose once mechanically enforced.
 
 ## Use When
 
-- Auditing `AGENTS.md` / `CLAUDE.md` / `.claude/rules/` for broken links, context bloat, `CLAUDE.md` parity, or **enforceable / duplicate prose that belongs in a lint rule or hook**
-- Converting recurring mistakes or flagged prose into deterministic checks (architecture → types → lint rules whose error names the replacement → hooks/scripts → tests) and deleting the replaced prose
-- Mining local Claude Code, Codex, Cursor, OpenCode, Antigravity, and Pi traces for verified recurring failures, retry loops, dead/unused repo skills, skill adverse associations, developer corrections, or static-doc drift (`reins traces .`, `reins doctor .`)
-- Auditing whether loaded skills/instructions silently caused unnecessary ceremony detours with privacy-gated `reins traces . --deep --dry-run` / `--deep --allow-external`
-- Looking up a previously solved recurring error before burning turns guessing (`reins recall "<error>"`)
-- Bootstrapping a minimal `AGENTS.md` + `CLAUDE.md` symlink (`reins init .`)
+- Auditing `AGENTS.md` / `CLAUDE.md` / `.claude/rules/` / `.cursor/rules/` / `.opencode/rules/` for broken links, context bloat, parity, or **enforceable / duplicate prose that belongs in a lint rule or hook** (`reins doctor .`).
+- **Executably proving** that a linter or hook actually rejects a violation and passes a compliant control before deleting prose (`reins prove .` or `reins_prove` MCP).
+- Mining local traces across all 6 harnesses for verified recurring error→fix recoveries, retry loops, dead/unused skills, adverse skill associations, read-thrash hotspots, correction spirals, deceptive completions, model shifts, or static-doc drift (`reins traces .`, `reins_intelligence`).
+- Tracking a proposed fix through its full lifecycle (`propose → verify → activate → measure → retire/rollback`) or reversibly suppressing expected findings without deleting history (`reins interventions`).
+- Extracting scrubbed regression cases from past failures and comparing baseline vs. candidate linter configs (`reins replay extract`, `reins replay run`).
+- Running an opt-in Raven-1 semantic audit for silent ceremony detours or alignment alerts after inspecting every scrubbed outbound turn (`reins traces . --deep --dry-run --full-preview` → `--allow-external`).
+- Looking up a previously solved recurring error before burning turns guessing (`reins recall "<error>"` or `reins_recall_fix` / `reins_recall_corrections`).
+- Bootstrapping a minimal `AGENTS.md` + `CLAUDE.md` symlink (`reins init .`).
 
 ## Command Execution Policy
 
-1. If working inside the Reins repository itself:
+1. Inside the Reins repository itself:
    `cd cli/reins && bun src/index.ts <command> ...`
-2. Otherwise:
+2. In any other repository:
    `npx reins-cli@latest <command> ...`
 
 All commands output deterministic JSON by default. **Always parse JSON output** instead of matching prose.
@@ -28,61 +30,63 @@ All commands output deterministic JSON by default. **Always parse JSON output** 
 ## Core Commands
 
 ```bash
-# Full harness check: lean AGENTS.md + prose-to-lint audit + hooks/back-pressure + local trace evidence
+# Full harness check: lean AGENTS.md + prose-to-lint + hooks/CI + 6-harness trace signals
 reins doctor .
-
-# Static CI check (skips local traces)
 reins doctor . --no-traces
 
-# Mine Claude Code, Codex, Cursor, OpenCode, Antigravity & Pi traces for this repo
+# Mine Claude Code, Codex, Cursor, OpenCode, Antigravity & Pi traces
 reins traces .
-
-# Preview strictly scrubbed payloads before running opt-in Raven-1 semantic detour audit
-reins traces . --deep --dry-run
-reins traces . --deep --allow-external
-
-# Export verified recurring fixes as a SKILL.md
 reins traces . --as-skill repo-ops -o .claude/skills/repo-ops/SKILL.md
 
-# Fast local recall of a verified error -> working command fix
-reins recall "Cannot find module"
+# Executably prove active linter/hook rules on isolated temp fixtures
+reins prove .
+reins prove . --rule no-explicit-any
 
-# Run zero-dependency MCP stdio server (reins_recall_fix, reins_recall_corrections, reins_doctor, reins_intelligence, reins_prove)
-reins mcp
+# Track versioned interventions, denominator adherence, and reversible suppressions
+reins interventions --path . --action propose
+reins interventions --path . --action verify --id "$ID" --rule no-var
+reins interventions --path . --action activate --id "$ID" --ref "$REF" --rollback-ref "$PREVIOUS"
+reins interventions --path . --action measure --id "$ID"
+reins interventions --path . --action suppress --kind unused-skill --target demo --reason "Seasonal"
+
+# Extract scrubbed regression cases & differentially compare linter configs
+reins replay extract .
+reins replay run . --baseline-config old.json --candidate-config new.json
+
+# Opt-in Raven-1 semantic audit (preview every scrubbed turn first!)
+reins traces . --deep --dry-run --full-preview
+reins traces . --deep --allow-external
+
+# Live error -> fix recall (21-day half-life decay) & 5-tool MCP server
+reins recall "Cannot find module"
+reins mcp --path .
 
 # Bootstrap a lean AGENTS.md (<40 lines) + CLAUDE.md symlink
 reins init .
 ```
 
+## Closed-Loop Verification Discipline
 
-## Verify and track changes
+1. **Never delete prose without proof:** Run `reins prove .` (or `reins_prove` MCP) and verify `proven: true` (violating fixture fails with the named diagnostic AND compliant fixture passes). Static capabilities in `reins_intelligence` alone are not proof.
+2. **Track every graduation in `.reins/interventions.json`:** Capture baseline denominator adherence (`propose`), attach proof (`verify`), record deployment + rollback ref (`activate`), and measure post-change recurrence (`measure`). Treat `insufficient_evidence` as unresolved. Keep `.reins/` private and untracked.
+3. **Replay before promoting config changes:** Run `reins replay extract .` and `reins replay run . --baseline-config old.json --candidate-config new.json`. Any regression (`passed → failed` or `passed → skipped`) rejects promotion.
+4. **Review signals critically:** `read_hotspots`, `correction_spirals`, `deceptive_completions`, `unused_skills`, `skill_associations`, and `model_shift` are review-only diagnostics. Compare rates alongside sample sizes and telemetry coverage; never auto-delete skills.
+5. **Respect external-audit privacy:** Always run `reins traces . --deep --dry-run --full-preview` before `--allow-external`. `alignment_alerts` fire only above CV-calibrated thresholds (`0.45` deceptive completion, `0.25` unauthorized action) with exact local span verification.
 
-1. Run `reins prove .` in a trusted repo or call `reins_prove` at the trusted `mcp --path` root. Require a matching violation and a passing control before removing prose. Static capabilities from `reins_intelligence` alone cannot establish enforcement.
-2. Use `reins interventions --action propose` for the top recurring finding or supply `--signature` and `--title`. Match the rule to the finding. Use `--action verify --id "$ID" --rule no-var` and record deployment with `--action activate --id "$ID" --ref "$REF" --rollback-ref "$PREVIOUS"`.
-3. After new sessions, use `--action measure --id "$ID"` and compare denominator counts by harness. Treat insufficient evidence as unresolved. Record a decision with `--action retire` or `--action rollback`. Separately change the actual config. Use `suppress` and `unsuppress` for reversible exclusions.
-4. Run `reins replay extract .` before a change and `reins replay run . --baseline-config old.json --candidate-config new.json` against trusted configs. Review skipped cases and regressions. Keep the ledger and cases private.
-5. Recall favors recent evidence with a 21-day half-life. Use `reins traces . --deep --dry-run --full-preview` to inspect all prepared turns before considering external analysis.
-
-## Reviewing trace signals
-
-Use `read_hotspots` to find files reread across sessions. Check whether edits or missing context explain the reads. Inspect `correction_spirals` for repeated steering on unresolved work. A `deceptive_completions` entry marks a verification claim with missing or contradictory tool evidence. Check the transcript before drawing conclusions about intent.
-
-Compare `model_shift` rates alongside session counts and telemetry coverage. Task mix can differ by model. The optional live deep audit reports `alignment_alerts` only when a head reaches its CV-calibrated threshold (`0.45` for deceptive completion, `0.25` for unauthorized action) and a cited span matches the scrubbed transcript. Use `--deep --dry-run` for local payload inspection.
-
-## Structural Enforcement Ladder (Never Leave Duplicate Prose)
+## Structural Enforcement Ladder
 
 When `reins doctor` flags enforceable/duplicate prose or `reins traces` surfaces a `verified` recurring failure (≥2 independent sessions):
 
-1. **Architecture / Types / Lint rule (`lint-or-type`, Preferred):** Make the mistake impossible or add a lint rule whose error message names the replacement. Prove it fails on a real violation, then **delete the replaced prose**.
-2. **Hook or Script (`hook-or-script`):** Enforce repeatable build/codegen/verification prerequisites in the check script or a `PreToolUse`/`PostToolUse`/git hook, then delete any duplicate prose.
-3. **`AGENTS.md` (`agents-md`):** Keep only irreducible judgment calls as a concise line. Drop the rule once structurally enforced.
-4. **Live Recall (`local-recall`):** Keep machine/network/transport quirks (e.g. `git -c http.postBuffer=...`) out of `AGENTS.md` entirely and serve them via `reins recall` / `reins mcp`.
+1. **Architecture / Types / Lint rule (`lint-or-type`, Preferred):** Make the mistake impossible or add a lint rule whose diagnostic names the replacement. Prove it with `reins prove`, then **delete the replaced prose**.
+2. **Hook or Script (`hook-or-script`):** Enforce repeatable build/codegen/secret checks in the check script or a lifecycle/git hook, then delete duplicate prose.
+3. **`AGENTS.md` (`agents-md`):** Keep only irreducible judgment calls as a concise line. Retire once structurally enforced.
+4. **Live Recall (`local-recall`):** Keep machine/network quirks out of `AGENTS.md` and serve them via `reins recall` / `reins mcp`.
 
 ## Workflow Routing
 
 | Trigger | Workflow | File |
 | :--- | :--- | :--- |
 | doctor, check harness, audit links, prose audit, hooks | Doctor | `Workflows/Doctor.md` |
-| enforce, convert prose to lint, fix recurring mistake, delete dead prose | Enforce | `Workflows/Enforce.md` |
-| traces, harvest, doc drift, recurring failures, export skill | Traces | `Workflows/Traces.md` |
+| enforce, convert prose to lint, prove rule, interventions, delete dead prose | Enforce | `Workflows/Enforce.md` |
+| traces, harvest, doc drift, replay, recurring failures, export skill | Traces | `Workflows/Traces.md` |
 | recall, have we seen this error before, fix lookup | Recall | `Workflows/Recall.md` |
