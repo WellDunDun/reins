@@ -3018,5 +3018,18 @@ describe("executable enforcement and intervention CLI", () => {
     expect(String(mcpPayload.output_path)).toContain("/.reins/reports/");
     expect(existsSync(String(mcpPayload.output_path))).toBe(true);
     rmSync(String(mcpPayload.output_path), { force: true });
+
+    // Caller-selected checkout outside trusted MCP root must omit proofs (never run repo-local linter binaries)
+    const untrustedDir = makeTempDir("v05-untrusted-mcp-");
+    writeFileSync(join(untrustedDir, ".oxlintrc.json"), JSON.stringify({ rules: { "no-var": "error" } }));
+    const untrustedRep = handleMcpRequest(
+      { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "reins_report", arguments: { path: untrustedDir, no_traces: true } } },
+      { defaultPath: repoDir },
+    );
+    expect(untrustedRep?.result?.isError).not.toBe(true);
+    const untrustedPayload = JSON.parse(String(untrustedRep?.result?.content?.[0]?.text ?? "{}"));
+    expect(untrustedPayload.summary.rules_total).toBe(0);
+    expect(untrustedPayload.summary.rules_proven).toBe(0);
+    rmSync(String(untrustedPayload.output_path), { force: true });
   });
 });

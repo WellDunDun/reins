@@ -19,6 +19,7 @@ export interface ReportOptions extends Pick<TracesOptions,
   ledgerPath?: string;
   noTraces?: boolean;
   trustConfig?: boolean;
+  includeProof?: boolean;
 }
 
 function reportSlug(name: string): string {
@@ -63,7 +64,7 @@ export function buildVisualReport(options: ReportOptions) {
     : undefined;
   const traces: VisualReportInput["traces"] = options.noTraces ? undefined : collectTracesReport(options);
   const proofOptions = { path: targetDir, trustConfig: options.trustConfig };
-  const proof = !isAll && hasDirectory ? runProof(proofOptions) : undefined;
+  const proof = !isAll && hasDirectory && options.includeProof !== false ? runProof(proofOptions) : undefined;
   let interventions: VisualReportInput["interventions"];
   if (!isAll || options.ledgerPath) {
     try {

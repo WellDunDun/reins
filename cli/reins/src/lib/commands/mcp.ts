@@ -326,12 +326,15 @@ function callTool(
   }
   if (name === "reins_report") {
     const isAll = args.all === true;
-    const target = resolve(typeof args.path === "string" && args.path ? args.path : (options.defaultPath ?? "."));
+    const trustedRoot = realpathSync(options.defaultPath ?? ".");
+    const target = resolve(typeof args.path === "string" && args.path ? args.path : trustedRoot);
     if (!isAll && !existsSync(target)) {
       return { isError: true, data: `Directory does not exist: ${target}` };
     }
+    const isTrustedRepo = !isAll && realpathSync(target) === trustedRoot;
     const limit = clampInt(args.limit, 500, 1, 5000);
-    // MCP never executes dynamic linter configs (trustConfig=false) and always writes to ~/.reins/reports/.
+    // MCP never executes dynamic linter configs (trustConfig=false), only runs proofs on the
+    // operator-selected trusted root (never caller-selected checkouts), and writes to ~/.reins/reports/.
     return {
       data: buildVisualReport({
         path: target,
@@ -339,6 +342,7 @@ function callTool(
         limit,
         noTraces: args.no_traces === true,
         trustConfig: false,
+        includeProof: isTrustedRepo,
         traceDir: options.traceDir,
         cachePath: options.cachePath,
       }),
