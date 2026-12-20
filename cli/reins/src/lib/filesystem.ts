@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 const IGNORED_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".expo"]);
 
-export function safeReadDir(dir: string): string[] {
+export function safeReadDir(dir: string): Array<string> {
   try {
     return readdirSync(dir);
   } catch {
@@ -25,14 +25,14 @@ function collectFileMatch(
   depth: number,
   maxDepth: number,
   pattern: RegExp,
-  results: string[],
+  results: Array<string>,
   walk: (next: string, nextDepth: number) => void,
 ): void {
-  if (IGNORED_DIRS.has(entry)) return;
+  if (IGNORED_DIRS.has(entry)) {return;}
 
   const fullPath = join(current, entry);
   const stat = safeStat(fullPath);
-  if (!stat) return;
+  if (!stat) {return;}
 
   if (stat.isDirectory()) {
     walk(fullPath, depth + 1);
@@ -44,11 +44,11 @@ function collectFileMatch(
   }
 }
 
-export function findFiles(dir: string, pattern: RegExp, maxDepth = 3): string[] {
-  const results: string[] = [];
+export function findFiles(dir: string, pattern: RegExp, maxDepth = 3): Array<string> {
+  const results: Array<string> = [];
 
   function walk(current: string, depth: number): void {
-    if (depth > maxDepth) return;
+    if (depth > maxDepth) {return;}
 
     for (const entry of safeReadDir(current)) {
       collectFileMatch(current, entry, depth, maxDepth, pattern, results, walk);

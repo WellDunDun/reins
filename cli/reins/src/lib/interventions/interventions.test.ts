@@ -1,0 +1,238 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runDeepAnalysis } from "../traces/raven-deep";
+import { HARNESS_NAMES } from "../types";
+import type { HarnessName, TraceEpisode } from "../types";
+import {
+  detectRetirementCandidates,
+  exponentialDecayWeight,
+  measureInterventionOutcome,
+  measureSignatureAdherence,
+} from "./adherence";
+import {
+  activateIntervention,
+  addSuppression,
+  isSuppressed,
+  loadInterventions,
+  loadSuppressions,
+  proposeIntervention,
+  recordInterventionMeasurement,
+  recordInterventionProof,
+  removeSuppression,
+  retireIntervention,
+  rollbackIntervention,
+  saveInterventions,
+  saveSuppressions,
+} from "./store";
+import type { InterventionProposal } from "./store";
+
+const dayMs = 86_400_000;
+const start = Date.parse("2026-01-01T00:00:00Z");
+const iso = (day: number) => new Date(start + day * dayMs).toISOString();
+const signature = "command not found";
+const proposal: InterventionProposal = {
+  finding_id: "arc_example",
+  finding_kind: "recovery",
+  title: "Use the installed runner",
+  target: "hook-or-script",
+  scope: "repo",
+  harnesses: [...HARNESS_NAMES],
+  signature,
+  supporting_sessions: ["before"],
+};
+
+function episode(day: number, failed = false, harness: HarnessName = "codex"): TraceEpisode {
+  const meta = { session_id: "session-" + day, project: "fixture", timestamp: iso(day), harness };
+  return {
+    ...meta,
+    read_efficiency: 1, total_reads: 0, redundant_reads: [], deceptive_completions: [], correction_spirals: 0,
+    cwd: "/fixture", source_path: "", source_mtime_ms: 0, model: "model-" + harness, goal: "Run checks",
+    commands_run: ["bun test"], files_touched: [], skills_invoked: [], rollback_events: [], timeline_turns: [],
+    tool_count: 1, error_count: Number(failed), corrections: [],
+    recoveries: failed ? [{
+      ...meta, arc_id: "arc_example", failed_input: "npm test", failed_tool: "shell", error_signature: signature,
+      recovery_tool: "shell", recovery_input: "bun test", recovery_outcome: "ok",
+    }] : [],
+    retry_loops: [],
+  };
+}
+
+function withStore(run: (options: { targetDir: string; ledgerPath: string; suppressionsPath: string }) => void) {
+  const dir = mkdtempSync(join(tmpdir(), "reins-ledger-"));
+  try {
+    run({ targetDir: dir, ledgerPath: join(dir, "ledger.json"), suppressionsPath: join(dir, "hidden.json") });
+    expect(existsSync(join(dir, ".reins"))).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe("intervention lifecycle", () => {
+  test("versions proof, activation, measurements and closure without shifting activation", () => {
+    const initial = proposeIntervention(proposal, start - dayMs);
+    expect(initial.id).toBe(proposeIntervention({ ...proposal, harnesses: [...HARNESS_NAMES].reverse() }).id);
+    const proof = { proven: true, enforcer: "hook", rule_kind: "runner", verified_at: iso(-1) };
+    expect(recordInterventionProof(initial, { ...proof, proven: false }).status).toBe("proposed");
+    const probe = { ...proof, command_run: "test", diagnostic_excerpt: "expected diagnostic" };
+    const verified = recordInterventionProof(initial, probe, start - dayMs);
+    expect(verified.proof).toEqual({ ...proof, diagnostic_excerpt: probe.diagnostic_excerpt });
+    expect(verified.status).toBe("verified");
+    const active = activateIntervention(verified, { enforcement_ref: "hook.sh", rollback_ref: "old" }, start);
+    const before = [episode(-2, true), episode(-1)];
+    const after = [0, 1, 2, 3, 4].map((day) => episode(day));
+    expect(measureInterventionOutcome(initial, after).sessions).toBe(0);
+    expect(measureInterventionOutcome(active, after).verdict).toBe("insufficient_evidence");
+    const early = measureInterventionOutcome(active, [...before, ...after], { nowMs: start + 3 * dayMs });
+    expect(early).toMatchObject({ sessions: 4, verdict: "insufficient_evidence" });
+    const measured = recordInterventionMeasurement(active, early);
+    const nowMs = start + 4 * dayMs;
+    const helped = measureInterventionOutcome(measured, [...before, ...after], { nowMs });
+    expect(helped).toMatchObject({ sessions: 5, opportunities: 5, violations: 0, delta_rate: -0.5, verdict: "helped" });
+    const regressed = measureInterventionOutcome(measured, [...before, ...after.map((_, i) => episode(i, true))], { nowMs });
+    expect(regressed).toMatchObject({ verdict: "regressed", delta_rate: 0.5 });
+    const retired = retireIntervention(recordInterventionMeasurement(measured, helped), "Obsolete", nowMs);
+    const rollback = rollbackIntervention(recordInterventionMeasurement(measured, regressed), "Regression", nowMs);
+    expect(rollback.status).toBe("rolled_back");
+    expect(rollback.rollback_ref).toBe("old");
+    expect(retired.status).toBe("retired");
+    expect(retired.history.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(retired.history[2]?.enforcement_ref).toBe("hook.sh");
+    expect(initial.history).toHaveLength(1);
+    expect(() => activateIntervention(retired)).toThrow();
+    withStore((options) => {
+      expect(loadInterventions(options)).toEqual([]);
+      saveInterventions([active], options);
+      saveInterventions([retired], options);
+      expect(statSync(options.ledgerPath).mode & 0o777).toBe(0o600);
+      expect(() => saveInterventions([{ ...active, version: 99 }], options)).toThrow();
+      expect(() => saveInterventions([active, retired], options)).toThrow();
+      expect(loadInterventions(options)).toEqual([retired]);
+      expect(readdirSync(options.targetDir)).toEqual(["ledger.json"]);
+      writeFileSync(options.ledgerPath, JSON.stringify({ version: 2, interventions: [] }));
+      expect(() => loadInterventions(options)).toThrow();
+    });
+  });
+
+  test("uses a saved baseline and requires at least three post opportunities even with a low session minimum", () => {
+    const baseline = { sessions: 3, opportunities: 3, violations: 0, violation_rate: 0, measured_at: iso(-1) };
+    const active = activateIntervention(proposeIntervention(proposal, start), { baseline }, start);
+    const options = { minPostSessions: 1, nowMs: start + 2 * dayMs };
+    expect(measureInterventionOutcome(active, [episode(0), episode(1)], options).verdict).toBe("insufficient_evidence");
+    expect(measureInterventionOutcome(active, [episode(0), episode(1), episode(2)], options).verdict).toBe("neutral");
+  });
+
+  test("only suggests retirement after ten clean eligible sessions spanning at least 30 days", () => {
+    const active = activateIntervention(proposeIntervention(proposal, start), {}, start);
+    const clean = Array.from({ length: 10 }, (_, i) => episode(i * 4));
+    const now = start + 36 * dayMs;
+    expect(detectRetirementCandidates([active, retireIntervention(active)], clean, now)).toEqual([active]);
+    expect(detectRetirementCandidates([active], clean.slice(1), now)).toEqual([]);
+    expect(detectRetirementCandidates([active], [...clean, episode(35, true)], now)).toEqual([]);
+    expect(detectRetirementCandidates([active], clean.map((_, i) => episode(i)), now)).toEqual([]);
+  });
+
+  test("suppressions expire and can be removed without changing the original evidence", () => {
+    withStore((options) => {
+      const records = [proposeIntervention(proposal, start)];
+      saveInterventions(records, options);
+      const entries = addSuppression(loadSuppressions(options), {
+        kind: "retry-loop", target: signature, reason: "Expected in fixture", scope: "repo", expires_at: iso(1),
+      }, start);
+      saveSuppressions(entries, options);
+      const loaded = loadSuppressions(options);
+      expect(loaded).toEqual(entries);
+      expect(statSync(options.suppressionsPath).mode & 0o777).toBe(0o600);
+      expect(isSuppressed(loaded, "retry-loop", signature, start)).toBe(true);
+      expect(isSuppressed(loaded, "retry-loop", signature, start + dayMs)).toBe(false);
+      expect(isSuppressed(loaded, "prose-rule", signature, start)).toBe(false);
+      saveSuppressions(removeSuppression(loaded, loaded[0].id), options);
+      expect(loadSuppressions(options)).toEqual([]);
+      expect(loaded).toHaveLength(1);
+      expect(loadInterventions(options)).toEqual(records);
+    });
+  });
+});
+
+describe("adherence", () => {
+  test("time decay keeps a floor and preserves missing, invalid and future timestamps", () => {
+    for (const ts of [undefined, "invalid", iso(0), iso(1)]) {expect(exponentialDecayWeight(ts, start)).toBe(1);}
+    expect(exponentialDecayWeight(iso(-21), start)).toBeCloseTo(0.5);
+    expect(exponentialDecayWeight(iso(-42), start)).toBeCloseTo(0.25);
+    expect(exponentialDecayWeight(iso(-500), start)).toBeGreaterThan(0.15);
+    expect(exponentialDecayWeight(iso(-500), start)).toBeLessThan(0.151);
+  });
+
+  test("distinguishes 5/5 and 5/500 across all six harnesses and groups by model", () => {
+    const all = Array.from({ length: 500 }, (_, i) => episode(i, i < 5, HARNESS_NAMES[i % HARNESS_NAMES.length]));
+    const options = { signature: "COMMAND  NOT FOUND", findingKind: "recovery" } as const;
+    expect(measureSignatureAdherence(all.slice(0, 5), options).violation_rate).toBe(1);
+    const stats = measureSignatureAdherence([...all, all[0]], options);
+    expect(stats).toMatchObject({ opportunities: 500, violations: 5, violation_rate: 0.01, sessions: 500 });
+    for (const harness of HARNESS_NAMES) {
+      expect(stats.by_harness[harness].sessions).toBeGreaterThan(80);
+      expect(stats.by_model["model-" + harness]).toEqual(stats.by_harness[harness]);
+    }
+    expect(measureSignatureAdherence([{ ...all[0], tool_count: 100 }], options).violation_rate).toBe(0.01);
+  });
+
+  test("counts only eligible events, exposures and corrections inside the requested time window", () => {
+    const ep = episode(1, true);
+    ep.skills_invoked = ["Runner"];
+    ep.retry_loops.push({
+      session_id: ep.session_id, harness: ep.harness, project: ep.project, timestamp: ep.timestamp, loop_id: "loop_1",
+      tool_name: "shell", command_snippet: "npm test", error_signature: signature, repeat_count: 4,
+    });
+    ep.corrections.push({
+      session_id: ep.session_id, harness: ep.harness, project: ep.project, timestamp: ep.timestamp,
+      correction_id: "cor_1", preceding_action: "npm test", user_correction: "use bun", agent_followup: "ok",
+    });
+    const rows = [episode(0), ep, episode(2)];
+    const options = { sinceMs: start + dayMs, untilMs: start + 2 * dayMs };
+    expect(measureSignatureAdherence(rows, { ...options, signature, findingKind: "retry-loop" }).violation_rate).toBe(1);
+    expect(measureSignatureAdherence(rows, { signature: "runner", findingKind: "skill-association" }))
+      .toMatchObject({ opportunities: 1, violations: 1 });
+    expect(measureSignatureAdherence(rows, { signature: "runner", findingKind: "unused-skill" }))
+      .toMatchObject({ opportunities: 3, violations: 1 });
+    for (const findingKind of ["prose-rule", "doc-drift", "correction"] as const) {
+      expect(measureSignatureAdherence(rows, { signature: "npm test", findingKind }))
+        .toMatchObject({ opportunities: 3, violations: 1 });
+    }
+  });
+});
+
+describe("Raven evidence isolation", () => {
+  test("valid friction or intent evidence cannot verify a context claim", async () => {
+    const ep = episode(0);
+    ep.skills_invoked = ["runner"];
+    const span = { text: ep.goal, sources: [{ path: [0, "content"], start: 0, end: ep.goal.length }] };
+    for (const other of ["friction", "intent_match"]) {
+      for (const evidence of [[], [{ ...span, text: "invalid" }]]) {
+        const report = await runDeepAnalysis([ep], {
+          apiKey: "test", allowExternal: true,
+          fetchFn: () => Promise.resolve(Response.json({ answers: {
+            [other]: { evidence: [span] },
+            context_hurt: { choice: "ceremony_detour", evidence },
+          } })),
+        });
+        expect(report.detours_detected).toBe(0);
+        expect(report.findings[0].context_hurt_verified).toBe(false);
+        expect(report.findings[0].verified_turns).toEqual([{ turn: 0, text: ep.goal, exact: true }]);
+        expect(report.findings[0].verification_note).toContain("Unverified");
+      }
+    }
+  });
+
+  test("full preview shows every scrubbed outbound turn and defaults to eight", async () => {
+    const ep = episode(0);
+    ep.timeline_turns = Array.from({ length: 12 }, (_, i) => ({
+      kind: "message", role: "user", text: "Step " + i + " dev@example.org",
+    }));
+    const sample = await runDeepAnalysis([ep], { dryRun: true });
+    const full = await runDeepAnalysis([ep], { dryRun: true, fullPreview: true });
+    expect(sample.scrubbed_preview?.[0].sample_turns).toHaveLength(8);
+    expect(full.scrubbed_preview?.[0].sample_turns).toHaveLength(12);
+    expect(full.scrubbed_preview?.[0].sample_turns[11]).toContain("[REDACTED_EMAIL]");
+  });
+});

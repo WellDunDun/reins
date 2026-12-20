@@ -1,3 +1,4 @@
+import { asRecord, parseJsonRecord, parseCustomChecksFile } from "../schemas";
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import vm from "node:vm";
@@ -10,12 +11,6 @@ const MAX_CUSTOM_CHECK_BYTES = 256 * 1024;
 const MAX_CUSTOM_PATTERN_LEN = 200;
 const REGEX_TIMEOUT_MS = 50;
 
-interface CustomCheck {
-  name: string;
-  type: "file-exists" | "file-contains";
-  path: string;
-  pattern?: string;
-}
 
 const LINTER_FILES = [
   "biome.json",
@@ -48,7 +43,7 @@ function checkLinter(targetDir: string): HarnessCheck {
   const pyproject = join(targetDir, "pyproject.toml");
   if (existsSync(pyproject)) {
     try {
-      if (/\[tool\.ruff/i.test(readFileSync(pyproject, "utf-8"))) {
+      if (/\[tool\.ruff/i.test(readFileSync(pyproject, "utf8"))) {
         return {
           code: "mechanical.linter",
           category: "mechanical",
@@ -86,8 +81,8 @@ function checkLinter(targetDir: string): HarnessCheck {
   };
 }
 
-function detectBackPressureSignals(targetDir: string): string[] {
-  const signals: string[] = [];
+function detectBackPressureSignals(targetDir: string): Array<string> {
+  const signals: Array<string> = [];
 
   const pkgPaths = [
     join(targetDir, "package.json"),
@@ -96,11 +91,10 @@ function detectBackPressureSignals(targetDir: string): string[] {
   let hasTest = false;
   let hasTypecheck = false;
   for (const pkgPath of pkgPaths) {
-    if (!existsSync(pkgPath)) continue;
+    if (!existsSync(pkgPath)) {continue;}
     try {
-      const pkg = JSON.parse(readFileSync(pkgPath, "utf-8")) as { scripts?: Record<string, string> };
-      const scripts = pkg.scripts ?? {};
-      if ("test" in scripts || "verify" in scripts) hasTest = true;
+      const scripts = asRecord(parseJsonRecord(readFileSync(pkgPath, "utf8"))?.scripts) ?? {};
+      if ("test" in scripts || "verify" in scripts) {hasTest = true;}
       if ("typecheck" in scripts || "type-check" in scripts || "tsc" in scripts || "verify" in scripts) {
         hasTypecheck = true;
       }
@@ -108,15 +102,15 @@ function detectBackPressureSignals(targetDir: string): string[] {
       // ignore
     }
   }
-  if (hasTest) signals.push("test");
-  if (hasTypecheck) signals.push("typecheck");
+  if (hasTest) {signals.push("test");}
+  if (hasTypecheck) {signals.push("typecheck");}
 
   const makefile = join(targetDir, "Makefile");
   if (existsSync(makefile)) {
     try {
-      const content = readFileSync(makefile, "utf-8");
-      if (/^test\s*:/m.test(content)) signals.push("make:test");
-      if (/^(lint|check)\s*:/m.test(content)) signals.push("make:check");
+      const content = readFileSync(makefile, "utf8");
+      if (/^test\s*:/m.test(content)) {signals.push("make:test");}
+      if (/^(lint|check)\s*:/m.test(content)) {signals.push("make:check");}
     } catch {
       // ignore
     }
@@ -125,17 +119,17 @@ function detectBackPressureSignals(targetDir: string): string[] {
   const pyproject = join(targetDir, "pyproject.toml");
   if (existsSync(pyproject)) {
     try {
-      const content = readFileSync(pyproject, "utf-8");
+      const content = readFileSync(pyproject, "utf8");
       if (/\[tool\.(pytest|unittest)/i.test(content) || existsSync(join(targetDir, "tests")))
-        signals.push("python:tests");
-      if (/\[tool\.(mypy|pyright|ty)/i.test(content)) signals.push("python:typecheck");
+        {signals.push("python:tests");}
+      if (/\[tool\.(mypy|pyright|ty)/i.test(content)) {signals.push("python:typecheck");}
     } catch {
       // ignore
     }
   }
 
-  if (existsSync(join(targetDir, "Cargo.toml"))) signals.push("cargo:test+types");
-  if (existsSync(join(targetDir, "go.mod"))) signals.push("go:test+types");
+  if (existsSync(join(targetDir, "Cargo.toml"))) {signals.push("cargo:test+types");}
+  if (existsSync(join(targetDir, "go.mod"))) {signals.push("go:test+types");}
 
   return [...new Set(signals)];
 }
@@ -170,14 +164,20 @@ function checkBackPressure(targetDir: string): HarnessCheck {
 }
 
 function checkHooks(targetDir: string): HarnessCheck {
-  const detected: string[] = [];
+  const detected: Array<string> = [];
 
-  const claudeSettings = join(targetDir, ".claude", "settings.json");
-  if (existsSync(claudeSettings)) {
+  const harnessHookConfigs: Array<[string, string]> = [
+    [join(targetDir, ".claude", "settings.json"), ".claude/settings.json hooks"],
+    [join(targetDir, ".cursor", "hooks.json"), ".cursor/hooks.json"],
+    [join(targetDir, ".gemini", "settings.json"), ".gemini/settings.json hooks"],
+  ];
+  for (const [configPath, label] of harnessHookConfigs) {
+    if (!existsSync(configPath)) {continue;}
     try {
-      const parsed = JSON.parse(readFileSync(claudeSettings, "utf-8")) as { hooks?: Record<string, unknown> };
-      if (parsed.hooks && Object.keys(parsed.hooks).length > 0) {
-        detected.push(".claude/settings.json hooks");
+      const parsed = parseJsonRecord(readFileSync(configPath, "utf8"));
+      const hooks = asRecord(parsed?.hooks) ?? (configPath.endsWith("hooks.json") ? parsed : undefined);
+      if (hooks && Object.keys(hooks).length > 0) {
+        detected.push(label);
       }
     } catch {
       // ignore
@@ -192,7 +192,7 @@ function checkHooks(targetDir: string): HarnessCheck {
     [join(targetDir, ".pre-commit-config.yaml"), ".pre-commit-config.yaml"],
   ];
   for (const [full, label] of gitHooks) {
-    if (existsSync(full)) detected.push(label);
+    if (existsSync(full)) {detected.push(label);}
   }
 
   if (detected.length > 0) {
@@ -265,18 +265,20 @@ function checkMcpBloat(targetDir: string): HarnessCheck | null {
   const mcpPaths = [
     join(targetDir, ".claude", "mcp.json"),
     join(targetDir, ".cursor", "mcp.json"),
+    join(targetDir, ".gemini", "settings.json"),
+    join(targetDir, ".opencode", "opencode.json"),
+    join(targetDir, "opencode.json"),
     join(targetDir, ".mcp.json"),
     join(targetDir, "mcp.json"),
   ];
   for (const mcpPath of mcpPaths) {
-    if (!existsSync(mcpPath)) continue;
+    if (!existsSync(mcpPath)) {continue;}
     try {
-      const config = JSON.parse(readFileSync(mcpPath, "utf-8")) as {
-        mcpServers?: Record<string, unknown>;
-        servers?: Record<string, unknown>;
-      };
-      const servers = config.mcpServers ?? config.servers ?? config;
-      if (typeof servers !== "object" || servers === null || Array.isArray(servers)) continue;
+      const config = parseJsonRecord(readFileSync(mcpPath, "utf8"));
+      if (!config) {continue;}
+      const isSettingsFile = mcpPath.endsWith("settings.json") || mcpPath.endsWith("opencode.json");
+      const servers = config.mcpServers ?? config.mcp ?? config.servers ?? (isSettingsFile ? undefined : config);
+      if (typeof servers !== "object" || servers === null || Array.isArray(servers)) {continue;}
       const count = Object.keys(servers).length;
       if (count > 10) {
         return {
@@ -304,9 +306,13 @@ function checkMcpBloat(targetDir: string): HarnessCheck | null {
 }
 
 function checkScopedRules(targetDir: string): HarnessCheck | null {
-  const rulesDirs = [join(targetDir, ".claude", "rules"), join(targetDir, ".cursor", "rules")];
+  const rulesDirs = [
+    join(targetDir, ".claude", "rules"),
+    join(targetDir, ".cursor", "rules"),
+    join(targetDir, ".opencode", "rules"),
+  ];
   for (const dir of rulesDirs) {
-    if (!existsSync(dir)) continue;
+    if (!existsSync(dir)) {continue;}
     try {
       const files = readdirSync(dir).filter((f) => !f.startsWith("."));
       if (files.length > 0) {
@@ -330,10 +336,10 @@ function readBoundedText(filePath: string): string {
   try {
     fd = openSync(filePath, "r");
     const size = Math.min(statSync(filePath).size, MAX_CUSTOM_CHECK_BYTES);
-    if (size === 0) return "";
+    if (size === 0) {return "";}
     const buf = Buffer.allocUnsafe(size);
     const bytesRead = readSync(fd, buf, 0, size, 0);
-    return buf.subarray(0, bytesRead).toString("utf-8");
+    return buf.subarray(0, bytesRead).toString("utf8");
   } finally {
     if (fd !== null) {
       try {
@@ -375,27 +381,29 @@ function resolveContainedCustomPath(
   rootReal: string,
   relCheckPath: string,
 ): { safe: boolean; fullPath: string; exists: boolean } {
-  if (isAbsolute(relCheckPath)) return { safe: false, fullPath: "", exists: false };
+  if (isAbsolute(relCheckPath)) {return { safe: false, fullPath: "", exists: false };}
   const candidate = resolve(rootReal, relCheckPath);
-  if (!isContainedInRoot(rootReal, candidate)) return { safe: false, fullPath: "", exists: false };
-  if (!existsSync(candidate)) return { safe: true, fullPath: candidate, exists: false };
+  if (!isContainedInRoot(rootReal, candidate)) {return { safe: false, fullPath: "", exists: false };}
+  if (!existsSync(candidate)) {return { safe: true, fullPath: candidate, exists: false };}
   try {
     const actual = realpathSync(candidate);
-    if (!isContainedInRoot(rootReal, actual)) return { safe: false, fullPath: "", exists: false };
+    if (!isContainedInRoot(rootReal, actual)) {return { safe: false, fullPath: "", exists: false };}
     return { safe: true, fullPath: actual, exists: true };
   } catch {
     return { safe: false, fullPath: "", exists: false };
   }
 }
 
-function runCustomChecks(targetDir: string): HarnessCheck[] {
-  const checksPath = join(targetDir, ".reins", "custom-checks.json");
-  if (!existsSync(checksPath)) return [];
+function readChecks(path: string): string {
+  try {return readFileSync(path, "utf8");} catch {return "";}
+}
 
-  let parsed: { checks?: unknown[] };
-  try {
-    parsed = JSON.parse(readFileSync(checksPath, "utf-8")) as { checks?: unknown[] };
-  } catch {
+function runCustomChecks(targetDir: string): Array<HarnessCheck> {
+  const checksPath = join(targetDir, ".reins", "custom-checks.json");
+  if (!existsSync(checksPath)) {return [];}
+
+  const parsed = parseCustomChecksFile(readChecks(checksPath));
+  if (!parsed) {
     return [
       {
         code: "mechanical.custom-invalid",
@@ -408,13 +416,11 @@ function runCustomChecks(targetDir: string): HarnessCheck[] {
     ];
   }
 
-  if (!Array.isArray(parsed.checks)) return [];
+  if (!parsed.checks) {return [];}
   const rootReal = realpathSync(resolve(targetDir));
-  const results: HarnessCheck[] = [];
-  for (const raw of parsed.checks) {
-    if (typeof raw !== "object" || raw === null) continue;
-    const check = raw as Partial<CustomCheck>;
-    if (!check.name || !check.path || (check.type !== "file-exists" && check.type !== "file-contains")) continue;
+  const results: Array<HarnessCheck> = [];
+  for (const check of parsed.checks) {
+    if (!check.name || !check.path || (check.type !== "file-exists" && check.type !== "file-contains")) {continue;}
 
     const resolved = resolveContainedCustomPath(rootReal, check.path);
     if (!resolved.safe) {
@@ -490,8 +496,8 @@ function runCustomChecks(targetDir: string): HarnessCheck[] {
   return results;
 }
 
-export function inspectMechanical(targetDir: string): HarnessCheck[] {
-  const checks: HarnessCheck[] = [
+export function inspectMechanical(targetDir: string): Array<HarnessCheck> {
+  const checks: Array<HarnessCheck> = [
     checkLinter(targetDir),
     checkBackPressure(targetDir),
     checkHooks(targetDir),
@@ -499,10 +505,10 @@ export function inspectMechanical(targetDir: string): HarnessCheck[] {
   ];
 
   const mcp = checkMcpBloat(targetDir);
-  if (mcp) checks.push(mcp);
+  if (mcp) {checks.push(mcp);}
 
   const scoped = checkScopedRules(targetDir);
-  if (scoped) checks.push(scoped);
+  if (scoped) {checks.push(scoped);}
 
   checks.push(...runCustomChecks(targetDir));
   return checks;
