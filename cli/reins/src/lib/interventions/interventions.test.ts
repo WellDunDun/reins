@@ -293,8 +293,9 @@ describe("Raven evidence isolation", () => {
   test("skips guardian-only JSON approval traces and falls back to keychain lookup", async () => {
     const guardian = episode(0);
     guardian.session_id = "guardian-1";
-    guardian.goal = "";
+    guardian.goal = "Evaluate risk for rm -rf tmp";
     guardian.timeline_turns = [
+      { kind: "message", role: "user", text: "Evaluate risk for rm -rf tmp" },
       { kind: "message", role: "assistant", text: '{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"safe"}' },
     ];
     const real = episode(1);
@@ -374,6 +375,16 @@ describe("Raven evidence isolation", () => {
       expect(calls).toBe(2);
       expect(third.cache_hits).toBe(0);
       expect(third.fresh_calls).toBe(1);
+
+      // Unwritable cache path does not discard completed analysis findings.
+      const unwritable = await runDeepAnalysis([grown], {
+        apiKey: "test",
+        allowExternal: true,
+        fetchFn,
+        deepCachePath: join(deepCachePath, "nested.json"),
+      });
+      expect(unwritable.sessions_analyzed).toBe(1);
+      expect(unwritable.cache_path).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

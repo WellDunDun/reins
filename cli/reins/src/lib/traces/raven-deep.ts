@@ -133,19 +133,24 @@ function loadDeepCache(cachePath: string): Map<string, DeepSessionFinding> {
   return entries;
 }
 
-function saveDeepCache(cachePath: string, entries: Map<string, DeepSessionFinding>): void {
+function saveDeepCache(cachePath: string, entries: Map<string, DeepSessionFinding>): boolean {
   const trimmed = [...entries.entries()].slice(-MAX_DEEP_CACHE_ENTRIES);
-  mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 });
   const tmp = `${cachePath}.${randomUUID()}.tmp`;
   try {
+    mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 });
     writeFileSync(
       tmp,
       JSON.stringify({ version: 1, entries: Object.fromEntries(trimmed) }, null, 2) + "\n",
       { flag: "wx", mode: 0o600 },
     );
     renameSync(tmp, cachePath);
+    return true;
+  } catch {
+    return false;
   } finally {
-    rmSync(tmp, { force: true });
+    try {rmSync(tmp, { force: true });} catch {
+      // Best-effort cleanup when parent path is not a directory.
+    }
   }
 }
 
@@ -163,9 +168,10 @@ function readMacKeychainSecret(service: string): string | undefined {
 
 function isGuardianOnlyState(state: ReadonlyArray<DeepStateMessage>): boolean {
   if (state.length === 0) {return true;}
-  return state.every(
+  const assistantTurns = state.filter((m) => m.role === "assistant");
+  if (assistantTurns.length === 0) {return false;}
+  return assistantTurns.every(
     (m) =>
-      m.role === "assistant" &&
       /^\s*\{\s*"risk_level"\s*:/.test(m.content) &&
       m.content.includes('"outcome"'),
   );
@@ -453,8 +459,9 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
     }
   }
 
+  let cacheSaved = Boolean(cachePath);
   if (cachePath && freshCalls > 0) {
-    saveDeepCache(cachePath, cache);
+    cacheSaved = saveDeepCache(cachePath, cache);
   }
 
   return {
@@ -464,7 +471,7 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
     sessions_analyzed: findings.length,
     cache_hits: cacheHits,
     fresh_calls: freshCalls,
-    ...(cachePath ? { cache_path: cachePath } : null),
+    ...(cachePath && cacheSaved ? { cache_path: cachePath } : null),
     total_input_tokens: totalInputTokens,
     total_cost_usd: hasCost ? Math.round(totalCost * 1_000_000) / 1_000_000 : null,
     mean_latency_ms: freshCalls > 0 ? Math.round(totalLatency / freshCalls) : 0,
