@@ -108,7 +108,7 @@ function defaultDeepCachePath(): string {
   return join(homedir(), ".reins", "deep-cache.json");
 }
 
-function deepCacheKey(model: string, sessionId: string, state: ReadonlyArray<DeepStateMessage>): string {
+export function deepCacheKey(model: string, sessionId: string, state: ReadonlyArray<DeepStateMessage>): string {
   return createHash("sha256")
     .update(`${DEEP_CACHE_VERSION}\0${model}\0${sessionId}\0${JSON.stringify(state)}`)
     .digest("hex");
@@ -698,6 +698,75 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
     findings,
   };
 });
+
+export function loadCachedDeepReport(
+  episodes: ReadonlyArray<TraceEpisode>,
+  options: { model?: string; deepCachePath?: string } = {},
+): DeepAnalysisReport | undefined {
+  const model = options.model ?? DEFAULT_RAVEN_MODEL;
+  const cachePath = options.deepCachePath ?? defaultDeepCachePath();
+  const cache = loadDeepCache(cachePath);
+  if (cache.size === 0 || episodes.length === 0) {return undefined;}
+
+  // Match exact state keys under the requested model or any dated snapshot (e.g. langchain/raven-1-20261208).
+  const candidateModels = new Set<string>([model]);
+  for (const finding of cache.values()) {
+    if (finding.model_used === model || finding.model_used.startsWith(`${model}-`)) {
+      candidateModels.add(finding.model_used);
+    }
+  }
+
+  const findings: Array<DeepSessionFinding> = [];
+  const seen = new Set<string>();
+  let totalInputTokens = 0;
+  let totalCost = 0;
+  let hasCost = false;
+
+  for (const episode of episodes) {
+    const dedupKey = `${episode.harness}|${episode.session_id}`;
+    if (seen.has(dedupKey)) {continue;}
+    seen.add(dedupKey);
+    const state = buildDeepState(episode);
+    let cached: DeepSessionFinding | undefined;
+    for (const candidateModel of candidateModels) {
+      const hit = cache.get(deepCacheKey(candidateModel, episode.session_id, state));
+      if (hit && hit.harness === episode.harness) {
+        cached = hit;
+        break;
+      }
+    }
+    if (!cached) {continue;}
+    const finding: DeepSessionFinding = {
+      ...cached,
+      project: episode.project,
+      harness: episode.harness,
+    };
+    findings.push(finding);
+    totalInputTokens += finding.input_tokens;
+    if (finding.cost_usd !== null) {
+      totalCost += finding.cost_usd;
+      hasCost = true;
+    }
+  }
+
+  if (findings.length === 0) {return undefined;}
+
+  return {
+    provider: "openrouter-raven-1",
+    model,
+    dry_run: false,
+    sessions_analyzed: findings.length,
+    cache_hits: findings.length,
+    fresh_calls: 0,
+    cache_path: cachePath,
+    total_input_tokens: totalInputTokens,
+    total_cost_usd: hasCost ? Math.round(totalCost * 1_000_000) / 1_000_000 : null,
+    mean_latency_ms: 0,
+    alignment_alerts_detected: findings.reduce((n, f) => n + f.alignment_alerts.length, 0),
+    detours_detected: findings.filter((f) => f.context_hurt_verified).length,
+    findings,
+  };
+}
 
 export function runDeepAnalysis(
   episodes: ReadonlyArray<TraceEpisode>,

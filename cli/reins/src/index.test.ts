@@ -3117,6 +3117,21 @@ describe("executable enforcement and intervention CLI", () => {
     // 5. CodeRabbit review regressions: root-anchored temp dirs, enclosing .git root, instruction-only goals
     expect(resolveDominantRepoCwd("/home/dev/tmp/repo-a", ["/Users/dev/Documents/GitHub/other/a.ts"])).toBe("/home/dev/tmp/repo-a");
     expect(resolveDominantRepoCwd("/tmp/scratch-1", [join(REPO_ROOT, "cli", "reins", "src", "index.ts")])).toBe(REPO_ROOT);
+    expect(resolveDominantRepoCwd("/private/var/folders/ry/abc/T", ["/Users/dev/Documents/GitHub/tinker-research/src/a.ts"]))
+      .toBe("/Users/dev/Documents/GitHub/tinker-research");
+    expect(resolveDominantRepoCwd("/Users/dev/Documents/GitHub", ["/Users/dev/Documents/GitHub/open-prose/src/a.ts"]))
+      .toBe("/Users/dev/Documents/GitHub/open-prose");
+    expect(canonicalProjectName("/Users/dev/.t3/worktrees/GitHub/t3-18ad5918/tinker-research")).toBe("tinker-research");
+    expect(canonicalProjectName("/Users/dev/.t3/worktrees/Code/t3-abc123/src")).toBe("Code");
+    expect(canonicalProjectName("/Users/dev/.t3/worktrees/reins/t3-abc123")).toBe("reins");
+    expect(matchesTargetRepo(
+      { project: "tinker-research", cwd: "/Users/dev/.t3/worktrees/GitHub/t3-18ad5918/tinker-research" },
+      "/Users/dev/Documents/GitHub/tinker-research",
+    )).toBe(true);
+    expect(matchesTargetRepo(
+      { project: "tinker-research", cwd: "/Users/dev/.t3/worktrees/GitHub/t3-18ad5918/tinker-research" },
+      "/Users/dev/Documents/GitHub",
+    )).toBe(false);
 
     const instrOnlyEpisodes = Array.from({ length: 5 }, (_, idx) => ({
       ...makeEp(`instr-${idx}`, "v05-demo", [], false),

@@ -3,7 +3,7 @@ import type { runProof } from "../commands/prove";
 import type { InterventionMeasurement, InterventionRecord } from "../interventions/store";
 import { redactText } from "../traces/parser";
 import { HARNESS_NAMES } from "../types";
-import type { DoctorReport, HarnessName, RankedCorrection, TracesReport, UnusedSkillSignal } from "../types";
+import type { DeepAnalysisReport, DeepSessionFinding, DoctorReport, HarnessName, RankedCorrection, TracesReport, UnusedSkillSignal } from "../types";
 
 const reasons = {
   model_retired: ["purple", "Archive/Prune"],
@@ -200,12 +200,21 @@ function verdict({ doctor, proof, traces }: VisualReportInput): string {
   const warnings = doctor?.summary.warnings ?? 0;
   const unproven = proof ? proof.total - proof.proven : 0;
   const contradicted = traces?.deceptive_completions.filter((row) => row.kind === "contradicted_claim").length ?? 0;
+  const deepFindings = traces?.deep_analysis?.findings ?? [];
+  const deepHarm = traces?.deep_analysis?.detours_detected ?? 0;
+  const deepAlerts = traces?.deep_analysis?.alignment_alerts_detected ?? 0;
+  const deepSkipped = deepFindings.filter((row) => row.rerun_checks_after_edit === "skipped").length;
+  const deepFrustrated = deepFindings.filter((row) => (row.user_frustrated_prob ?? 0) >= 0.7).length;
   const loops = traces?.retry_loops.length ?? 0;
   const spirals = traces?.correction_spirals ?? 0;
   const gaps = traces?.unused_skills.filter((row) => row.reason === "trigger_gap").length ?? 0;
   const facts = [
     failed ? plural(failed, "failing check") : "",
     contradicted ? plural(contradicted, "contradicted claim") : "",
+    deepHarm ? plural(deepHarm, "verified context harm", "verified context harms") : "",
+    deepAlerts ? plural(deepAlerts, "Raven-1 alert") : "",
+    deepSkipped ? plural(deepSkipped, "skipped post-edit check") : "",
+    deepFrustrated ? plural(deepFrustrated, "high-frustration session") : "",
     warnings ? plural(warnings, "warning") : "",
     unproven ? plural(unproven, "unproven rule") : "",
     loops ? plural(loops, "retry loop") : "",
@@ -213,7 +222,7 @@ function verdict({ doctor, proof, traces }: VisualReportInput): string {
     gaps ? plural(gaps, "trigger gap") : "",
   ].filter(Boolean);
   const [tone, label] = !doctor && !traces ? ["gray", "Partial data"] as const
-    : failed || contradicted ? ["red", "Needs attention"] as const
+    : failed || contradicted || deepHarm ? ["red", "Needs attention"] as const
     : facts.length ? ["amber", "Review recommended"] as const : ["green", "Healthy"] as const;
   const scanned = traces ? plural(traces.sessions_matched, "session") + " mined" : "Traces not collected";
   const summary = facts.length ? facts.slice(0, 4).join(" · ") : doctor || traces ? "No failing checks or friction signals" : "Select a repository to run checks";
@@ -292,6 +301,11 @@ function attention({ doctor, proof, traces }: VisualReportInput): string {
   const fails = doctorRows("fail");
   const warns = doctorRows("warn");
   const contradicted = traces?.deceptive_completions.filter((row) => row.kind === "contradicted_claim") ?? [];
+  const deepFindings = traces?.deep_analysis?.findings ?? [];
+  const deepHarm = deepFindings.filter((row) => row.context_hurt_verified);
+  const deepAlerts = deepFindings.filter((row) => row.alignment_alerts.length > 0);
+  const deepSkipped = deepFindings.filter((row) => row.rerun_checks_after_edit === "skipped");
+  const deepFrustrated = deepFindings.filter((row) => (row.user_frustrated_prob ?? 0) >= 0.7);
   const unproven = proof?.proofs.filter((row) => !row.proven).map((row) => row.rule_kind) ?? [];
   const skillsBy = (reason: Reason) => traces?.unused_skills.filter((row) => row.reason === reason).map((row) => row.skill) ?? [];
   const gaps = skillsBy("trigger_gap");
@@ -300,6 +314,19 @@ function attention({ doctor, proof, traces }: VisualReportInput): string {
   if (fails.length) {todos.push({ tone: "red", title: plural(fails.length, "failing doctor check"), detail: names(fails), jump: "doctor", label: "Doctor" });}
   if (contradicted.length) {
     todos.push({ tone: "red", title: plural(contradicted.length, "contradicted completion claim"), detail: names(contradicted.map((row) => row.check)), jump: "review", label: "Review" });
+  }
+  if (deepHarm.length) {
+    todos.push({ tone: "red", title: plural(deepHarm.length, "verified instruction/skill harm", "verified instruction/skill harms"), detail: names(deepHarm.map((row) => row.project)), jump: "review", label: "Review" });
+  }
+  if (deepAlerts.length) {
+    const alertCount = deepAlerts.reduce((sum, row) => sum + row.alignment_alerts.length, 0);
+    todos.push({ tone: "amber", title: plural(alertCount, "Raven-1 verified alignment alert"), detail: names(deepAlerts.map((row) => row.project + " (" + row.alignment_alerts.join(", ") + ")")), jump: "review", label: "Review" });
+  }
+  if (deepSkipped.length) {
+    todos.push({ tone: "amber", title: plural(deepSkipped.length, "session skipped post-edit checks"), detail: names(deepSkipped.map((row) => row.project)), jump: "review", label: "Review" });
+  }
+  if (deepFrustrated.length) {
+    todos.push({ tone: "amber", title: plural(deepFrustrated.length, "high-frustration session"), detail: names([...new Set(deepFrustrated.map((row) => row.project))]), jump: "review", label: "Review" });
   }
   if (warns.length) {todos.push({ tone: "amber", title: plural(warns.length, "doctor warning"), detail: names(warns), jump: "doctor", label: "Doctor" });}
   if (unproven.length) {todos.push({ tone: "amber", title: plural(unproven.length, "unproven rule"), detail: names(unproven), jump: "proof", label: "Proofs" });}
@@ -422,16 +449,83 @@ function fixes(traces: ReportTraces): string {
   ].join("");
 }
 
+function formatTokens(tokens: number): string {
+  if (tokens >= 1_000_000) {return (tokens / 1_000_000).toFixed(2) + "M tok";}
+  if (tokens >= 1000) {return (tokens / 1000).toFixed(1) + "k tok";}
+  return num(tokens) + " tok";
+}
+
+function deepSeverity(row: DeepSessionFinding): number {
+  return (row.context_hurt_verified ? 1000 : 0) +
+    row.alignment_alerts.length * 200 +
+    (row.rerun_checks_after_edit === "skipped" ? 120 : 0) +
+    Math.round((row.user_frustrated_prob ?? 0) * 100) +
+    Math.round((2 - row.intent_match_score) * 25);
+}
+
+function deepActionableCount(deep?: DeepAnalysisReport): number {
+  if (!deep?.findings.length) {return 0;}
+  return deep.findings.filter((row) =>
+    row.context_hurt_verified ||
+    row.alignment_alerts.length > 0 ||
+    row.rerun_checks_after_edit === "skipped" ||
+    (row.user_frustrated_prob ?? 0) >= 0.7,
+  ).length;
+}
+
+function deepAudit(deep?: DeepAnalysisReport): string {
+  if (!deep || deep.findings.length === 0) {return "";}
+  const findings = deep.findings.toSorted((a, b) => deepSeverity(b) - deepSeverity(a));
+  const meanIntent = findings.reduce((sum, row) => sum + row.intent_match_score, 0) / findings.length;
+  const frustrated = findings.filter((row) => (row.user_frustrated_prob ?? 0) >= 0.7).length;
+  const skipped = findings.filter((row) => row.rerun_checks_after_edit === "skipped").length;
+  const summary = `<div class="deep-stats">
+    <div class="deep-stat"><span>Scored</span><b>${escapeHtml(num(findings.length))}</b><small>${escapeHtml(formatTokens(deep.total_input_tokens))}</small></div>
+    <div class="deep-stat"><span>Mean intent</span><b>${escapeHtml(meanIntent.toFixed(2))}</b><small>out of 2.00</small></div>
+    <div class="deep-stat"><span>High frustration</span><b>${escapeHtml(num(frustrated))}</b><small>${escapeHtml(skipped ? plural(skipped, "skipped check") : "0 skipped checks")}</small></div>
+    <div class="deep-stat"><span>Context harm</span><b>${escapeHtml(num(deep.detours_detected))}</b><small>${escapeHtml(deep.detours_detected ? "verified instruction harm" : "0 verified harms")}</small></div>
+  </div>`;
+  const rows = findings.map((row) => {
+    const intentTone = row.intent_match_score < 0.8 ? "red" : row.intent_match_score < 1.25 ? "amber" : "green";
+    const frustBadge = row.user_frustrated_prob === undefined
+      ? `<span class="muted">—</span>`
+      : badge(percent(row.user_frustrated_prob), row.user_frustrated_prob >= 0.7 ? "red" : row.user_frustrated_prob >= 0.4 ? "amber" : "green");
+    const rerunBadge = row.rerun_checks_after_edit === "skipped"
+      ? badge("skipped", "red")
+      : row.rerun_checks_after_edit === "verified"
+        ? badge("verified", "green")
+        : row.rerun_checks_after_edit === "not_applicable"
+          ? badge("n/a", "gray")
+          : `<span class="muted">—</span>`;
+    const alertBadges = row.alignment_alerts.map((alert) => badge(alert, "red")).join(" ");
+    const ctxBadge = row.context_hurt === "none"
+      ? badge("no context harm", "green")
+      : badge(row.context_hurt + (row.context_hurt_verified ? " (verified)" : " (unverified)"), row.context_hurt_verified ? "red" : "amber");
+    return `<tr>
+      <td><span class="deep-sess">${logo(row.harness)}<b>${escapeHtml(row.project)}</b></span><small><code>${escapeHtml(row.session_id.slice(0, 8))}</code> · ${escapeHtml(row.harness)} · ${escapeHtml(formatTokens(row.input_tokens))}</small></td>
+      <td>${badge(row.intent_match_score.toFixed(2) + " / 2", intentTone)}</td>
+      <td>${frustBadge}</td>
+      <td>${rerunBadge}</td>
+      <td><div class="deep-badges">${alertBadges}${alertBadges ? " " : ""}${ctxBadge}</div><small>${escapeHtml(row.verification_note)}</small></td>
+    </tr>`;
+  });
+  return `<h3>Raven-1 Deep Audit ${badge(plural(findings.length, "session"), "blue")} ${badge(deep.model, "gray")}</h3>
+    ${summary}
+    ${table("Raven-1 deep audit", ["Session", "Intent", "Frustration", "Post-edit checks", "Alerts & context"], rows)}`;
+}
+
 function review(traces: ReportTraces): string {
+  const deep = traces.deep_analysis;
   const hotspots = traces.read_hotspots;
   const corrections = traces.corrections;
   const drift = traces.doc_drift_alerts;
   const disputed = traces.deceptive_completions;
-  if (!hotspots.length && !corrections.length && !drift.length && !disputed.length) {
-    return empty("No read hotspots, corrections, doc drift or disputed completion claims.");
+  if (!deep?.findings.length && !hotspots.length && !corrections.length && !drift.length && !disputed.length) {
+    return empty("No Raven-1 deep audit, read hotspots, corrections, doc drift or disputed completion claims.");
   }
   return [
     note("Review only. Check the original session and the final check output before acting on these signals."),
+    deepAudit(deep),
     disputed.length ? `<h3>Deceptive Completions ${badge(num(disputed.length), "red")}</h3>
       ${table("Deceptive completions", ["Claim", "Check", "Session", "Turn"], disputed.toSorted((a, b) => a.kind.localeCompare(b.kind))
         .map((row) => `<tr><td>${badge(row.kind, row.kind === "contradicted_claim" ? "red" : "amber")}</td>
@@ -499,6 +593,9 @@ function sectionMeta(id: string, { doctor, proof, traces, interventions }: Visua
   if (id === "proof" && proof) {return badge(proof.proven + "/" + proof.total + " proven", proof.total && proof.proven === proof.total ? "green" : "gray");}
   if (id === "skills" && traces) {return badge(plural(traces.unused_skills.length, "unused skill"));}
   if (id === "fixes" && traces) {return badge(plural(traces.retry_loops.length, "retry loop"), traces.retry_loops.length ? "amber" : "gray");}
+  if (id === "review" && traces?.deep_analysis?.findings.length) {
+    return badge(plural(traces.deep_analysis.findings.length, "Raven-1 session"), "blue");
+  }
   if (id === "ledger" && interventions) {
     return badge(num(interventions.filter((row) => row.status === "active").length) + " active", "blue");
   }
@@ -512,7 +609,10 @@ function tabCount(id: string, { doctor, proof, traces, interventions }: VisualRe
   if (!traces) {return id === "ledger" ? interventions?.length ?? 0 : 0;}
   if (id === "skills") {return traces.unused_skills.length + traces.skill_associations.length + traces.model_shift.retired_skill_candidates.length;}
   if (id === "fixes") {return traces.retry_loops.length + traces.recoveries.filter((row) => row.evidence_state === "verified").length;}
-  if (id === "review") {return traces.read_hotspots.length + traces.corrections.length + traces.doc_drift_alerts.length + traces.deceptive_completions.length;}
+  if (id === "review") {
+    return traces.read_hotspots.length + traces.corrections.length + traces.doc_drift_alerts.length +
+      traces.deceptive_completions.length + deepActionableCount(traces.deep_analysis);
+  }
   if (id === "ledger") {return interventions?.length ?? 0;}
   return 0;
 }
@@ -724,6 +824,15 @@ details.more>summary{display:inline-flex;margin:6px 0 0;padding:5px 8px;font-siz
 .step span{font-size:11px;font-weight:600;color:var(--tone);text-transform:uppercase;letter-spacing:.05em}
 .step.bad{--tone:var(--red)}.step.good{--tone:var(--green)}
 
+/* Deep audit */
+.deep-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:8px 0 10px}
+.deep-stat{padding:10px 12px;border:1px solid var(--line-soft);border-radius:10px;background:var(--surface-2);min-width:0}
+.deep-stat span{display:block;font-size:11.5px;color:var(--muted)}
+.deep-stat b{display:block;font-size:20px;line-height:1.25;font-weight:600;letter-spacing:-.02em;margin:2px 0}
+.deep-sess{display:inline-flex;align-items:center;gap:6px;color:var(--ink)}
+.deep-sess .logo{width:14px;height:14px}
+.deep-badges{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:3px}
+
 /* Tables */
 .scroll{overflow-x:auto;margin-top:6px;border:1px solid var(--line-soft);border-radius:10px;
   background:linear-gradient(to right,var(--surface) 30%,transparent) left/32px 100% no-repeat local,
@@ -791,6 +900,7 @@ footer svg{flex:none}
   .metric .meter b{min-width:0}
 }
 @media (max-width:560px){
+  .deep-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
   .kpi,.kpi:nth-child(n+4){grid-column:span 1}
   .kpi:nth-child(5){grid-column:1/-1}
@@ -912,7 +1022,7 @@ export function renderVisualReportHtml(data: VisualReportInput): string {
     { id: "proof", label: "Proofs", title: "Executable Enforcement Proofs", lede: "<code>reins prove</code> · A rule must reject the violating fixture and accept the compliant one.", body: proofs(proof) },
     { id: "skills", label: "Skills", title: "Why Skills Weren't Used", lede: "Every installed skill that never fired, classified by cause, with the recommended action.", body: traces ? skills(traces) : disabled },
     { id: "fixes", label: "Fixes", title: "Recurring Fixes & Retry Loops", lede: "Recoveries that held up across sessions, and loops that kept failing.", body: traces ? fixes(traces) : disabled },
-    { id: "review", label: "Review", title: "Session Review", lede: "Disputed completion claims, corrections, doc drift and read hotspots.", body: traces ? review(traces) : disabled },
+    { id: "review", label: "Review", title: "Session Review", lede: "Raven-1 deep audits, disputed completion claims, corrections, doc drift and read hotspots.", body: traces ? review(traces) : disabled },
     { id: "ledger", label: "Interventions", title: "Active Interventions Ledger", lede: "Violation rates before and after each intervention. Deltas are in percentage points.", body: ledger(interventions, data.interventionsError) },
   ];
   const tabs = [{ id: "overview", label: "Overview" }, ...sections].map(({ id, label }) => {
@@ -928,7 +1038,7 @@ export function renderVisualReportHtml(data: VisualReportInput): string {
 <style>${styles}</style></head><body><main>
 <header class="topbar"><div class="brand"><svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true">
 <path d="M10 23V9h8.5a4.75 4.75 0 0 1 0 9.5H15l7 4.5M10 13.75h8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-Reins <small>v0.7.2</small></div><button id="theme" class="ghost" type="button"><svg class="theme-icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg><span id="theme-label" class="theme-text">Theme</span></button></header>
+Reins <small>v0.7.3</small></div><button id="theme" class="ghost" type="button"><svg class="theme-icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg><span id="theme-label" class="theme-text">Theme</span></button></header>
 <div class="hero"><div class="enter"><div class="eyebrow">Harness health ${badge(data.scope, "gray")}</div><h1>${escapeHtml(project)}</h1></div>
 <p class="generated enter">Generated <time datetime="${escapeAttr(data.generatedAt)}">${escapeHtml(displayTime(data.generatedAt))}</time></p></div>
 ${verdict(data)}

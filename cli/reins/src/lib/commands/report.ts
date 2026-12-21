@@ -5,14 +5,16 @@ import { basename, dirname, join, resolve } from "node:path";
 import { loadInterventions } from "../interventions/store";
 import { renderVisualReportHtml } from "../report/html";
 import type { VisualReportInput } from "../report/html";
+import { loadCachedDeepReport } from "../traces/raven-deep";
 import { buildDoctorReport } from "./doctor";
 import { runProof } from "./prove";
-import { collectTracesReport } from "./traces";
+import { collectTracesReportAsync, loadMatchedTraces } from "./traces";
 import type { TracesOptions } from "./traces";
 
 export interface ReportOptions extends Pick<TracesOptions,
   "path" | "all" | "limit" | "maxItems" | "harness" | "traceDir" | "cachePath" |
-  "forceSync" | "persistCache" | "perHarness" | "suppressionsPath"
+  "forceSync" | "persistCache" | "perHarness" | "suppressionsPath" |
+  "deep" | "allowExternal" | "deepLimit" | "model" | "apiKey" | "fetchFn"
 > {
   outPath?: string;
   writeFile?: boolean;
@@ -20,6 +22,7 @@ export interface ReportOptions extends Pick<TracesOptions,
   noTraces?: boolean;
   trustConfig?: boolean;
   includeProof?: boolean;
+  deepCachePath?: string;
 }
 
 function reportSlug(name: string): string {
@@ -51,7 +54,7 @@ function writeReport(path: string, html: string): void {
   }
 }
 
-export function buildVisualReport(options: ReportOptions) {
+function finalizeVisualReport(options: ReportOptions, traces: VisualReportInput["traces"]) {
   const isAll = Boolean(options.all);
   const targetDir = resolve(options.path);
   const hasDirectory = statSync(targetDir, { throwIfNoEntry: false })?.isDirectory();
@@ -62,7 +65,6 @@ export function buildVisualReport(options: ReportOptions) {
   const doctor = !isAll && hasDirectory
     ? buildDoctorReport({ path: targetDir, traces: false, suppressionsPath: options.suppressionsPath })
     : undefined;
-  const traces: VisualReportInput["traces"] = options.noTraces ? undefined : collectTracesReport(options);
   const proofOptions = { path: targetDir, trustConfig: options.trustConfig };
   const proof = !isAll && hasDirectory && options.includeProof !== false ? runProof(proofOptions) : undefined;
   let interventions: VisualReportInput["interventions"];
@@ -84,6 +86,7 @@ export function buildVisualReport(options: ReportOptions) {
   });
   if (options.writeFile !== false) {writeReport(outputPath, html);}
   const skills = traces?.unused_skills ?? [];
+  const deep = traces?.deep_analysis;
   return {
     command: "report",
     schema_version: "1.0",
@@ -105,6 +108,43 @@ export function buildVisualReport(options: ReportOptions) {
       retry_loops: traces?.retry_loops.length ?? 0,
       read_hotspots: traces?.read_hotspots.length ?? 0,
       active_interventions: interventions?.filter((entry) => entry.status === "active").length ?? 0,
+      ...(deep ? {
+        deep_sessions_analyzed: deep.sessions_analyzed,
+        deep_frustrated_sessions: deep.findings.filter((f) => (f.user_frustrated_prob ?? 0) >= 0.7).length,
+        deep_context_harm_verified: deep.detours_detected,
+        deep_alignment_alerts: deep.alignment_alerts_detected,
+      } : null),
     },
   } as const;
+}
+
+export function buildVisualReport(options: ReportOptions) {
+  let traces: VisualReportInput["traces"];
+  if (!options.noTraces) {
+    const { report, matched } = loadMatchedTraces(options);
+    // Automatically attach cached Raven-1 findings when reading default traces or explicit deepCachePath.
+    if (!options.traceDir || options.deepCachePath) {
+      const cachedDeep = loadCachedDeepReport(matched, {
+        model: options.model,
+        deepCachePath: options.deepCachePath,
+      });
+      if (cachedDeep) {
+        report.deep_analysis = cachedDeep;
+      }
+    }
+    traces = report;
+  }
+  return finalizeVisualReport(options, traces);
+}
+
+export async function buildVisualReportAsync(options: ReportOptions) {
+  if (!options.deep || options.noTraces) {
+    return buildVisualReport(options);
+  }
+  const traces = await collectTracesReportAsync({
+    ...options,
+    deep: true,
+    deepLimit: options.deepLimit ?? 10,
+  });
+  return finalizeVisualReport(options, traces);
 }
