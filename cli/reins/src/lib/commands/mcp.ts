@@ -12,7 +12,7 @@ import { buildVisualReport } from "./report";
 import { collectTracesReport } from "./traces";
 
 const PROTOCOL_VERSION = "2024-11-05";
-const SERVER_VERSION = "0.7.2";
+const SERVER_VERSION = "0.7.3";
 
 const INTELLIGENCE_SIGNALS = ["read_hotspots", "model_shift", "deceptive_completions", "pruning", "all"] as const;
 type IntelligenceSignal = (typeof INTELLIGENCE_SIGNALS)[number];

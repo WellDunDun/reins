@@ -699,6 +699,70 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
   };
 });
 
+export function loadCachedDeepReport(
+  episodes: ReadonlyArray<TraceEpisode>,
+  options: { model?: string; deepCachePath?: string } = {},
+): DeepAnalysisReport | undefined {
+  const model = options.model ?? DEFAULT_RAVEN_MODEL;
+  const cachePath = options.deepCachePath ?? defaultDeepCachePath();
+  const cache = loadDeepCache(cachePath);
+  if (cache.size === 0 || episodes.length === 0) {return undefined;}
+
+  // Latest cached v3 finding per session matching the requested model (including dated snapshots like langchain/raven-1-20261208).
+  const matchesModel = (findingModel: string): boolean =>
+    findingModel === model || findingModel.startsWith(`${model}-`);
+  const latestV3BySession = new Map<string, DeepSessionFinding>();
+  for (const finding of cache.values()) {
+    if (matchesModel(finding.model_used) && finding.rerun_checks_after_edit !== undefined) {
+      latestV3BySession.set(finding.session_id, finding);
+    }
+  }
+
+  const findings: Array<DeepSessionFinding> = [];
+  const seen = new Set<string>();
+  let totalInputTokens = 0;
+  let totalCost = 0;
+  let hasCost = false;
+
+  for (const episode of episodes) {
+    if (seen.has(episode.session_id)) {continue;}
+    seen.add(episode.session_id);
+    const state = buildDeepState(episode);
+    const exactKey = deepCacheKey(model, episode.session_id, state);
+    const cached = cache.get(exactKey) ?? latestV3BySession.get(episode.session_id);
+    if (!cached) {continue;}
+    const finding: DeepSessionFinding = {
+      ...cached,
+      project: episode.project,
+      harness: episode.harness,
+    };
+    findings.push(finding);
+    totalInputTokens += finding.input_tokens;
+    if (finding.cost_usd !== null) {
+      totalCost += finding.cost_usd;
+      hasCost = true;
+    }
+  }
+
+  if (findings.length === 0) {return undefined;}
+
+  return {
+    provider: "openrouter-raven-1",
+    model,
+    dry_run: false,
+    sessions_analyzed: findings.length,
+    cache_hits: findings.length,
+    fresh_calls: 0,
+    cache_path: cachePath,
+    total_input_tokens: totalInputTokens,
+    total_cost_usd: hasCost ? Math.round(totalCost * 1_000_000) / 1_000_000 : null,
+    mean_latency_ms: 0,
+    alignment_alerts_detected: findings.reduce((n, f) => n + f.alignment_alerts.length, 0),
+    detours_detected: findings.filter((f) => f.context_hurt_verified).length,
+    findings,
+  };
+}
+
 export function runDeepAnalysis(
   episodes: ReadonlyArray<TraceEpisode>,
   options: DeepAnalysisOptions = {},

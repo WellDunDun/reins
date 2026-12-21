@@ -14,7 +14,7 @@ import { scaffoldRepo } from './commands/init';
 import type { InitOptions, InitResult } from './commands/init';
 import { buildRecallReport } from './commands/recall';
 import type { RecallOptions, RecallReport } from './commands/recall';
-import { buildVisualReport } from "./commands/report";
+import { buildVisualReport, buildVisualReportAsync } from "./commands/report";
 import type { ReportOptions } from "./commands/report";
 import { collectTracesReport, collectTracesReportAsync } from './commands/traces';
 import type { TracesOptions } from './commands/traces';
@@ -181,7 +181,7 @@ export class HarnessEngine extends Context.Service<
   typeof commands & {
     readonly init: (options: InitOptions) => Effect.Effect<InitResult, DirectoryNotFoundError | FileIoError>;
     readonly recall: (options: RecallOptions) => Effect.Effect<RecallReport>;
-    readonly report: (options: ReportOptions) => Effect.Effect<ReturnType<typeof buildVisualReport>, DirectoryNotFoundError | FileIoError>;
+    readonly report: (options: ReportOptions) => Effect.Effect<ReturnType<typeof buildVisualReport>, ReinsError>;
     readonly traces: (options: TracesOptions) => Effect.Effect<TracesReport, ReinsError>;
     readonly writeOutput: (filePath: string, content: string) => Effect.Effect<string, FileIoError>;
   }
@@ -211,14 +211,36 @@ export class HarnessEngine extends Context.Service<
       if (!options.all && !existsSync(targetDir)) {
         return yield* new DirectoryNotFoundError({ path: targetDir });
       }
-      return yield* Effect.try({
-        try: () => buildVisualReport(options),
-        catch: (error) =>
-          new FileIoError({
-            path: targetDir,
-            operation: "build visual report for",
+      if (!options.deep || options.noTraces) {
+        return yield* Effect.try({
+          try: () => buildVisualReport(options),
+          catch: (error) =>
+            new FileIoError({
+              path: targetDir,
+              operation: "build visual report for",
+              detail: error instanceof Error ? error.message : String(error),
+            }),
+        });
+      }
+      return yield* Effect.tryPromise({
+        try: () => buildVisualReportAsync(options),
+        catch: (error) => {
+          if (
+            error instanceof DirectoryNotFoundError ||
+            error instanceof ExternalApiError ||
+            error instanceof ResponseDecodeError ||
+            error instanceof FileIoError ||
+            error instanceof PrivacyGateError ||
+            error instanceof MissingApiKeyError
+          ) {
+            return error;
+          }
+          return new ExternalApiError({
+            status: 0,
             detail: error instanceof Error ? error.message : String(error),
-          }),
+            retryable: false,
+          });
+        },
       });
     }),
     traces: Effect.fn("HarnessEngine.traces")(function* (options: TracesOptions) {

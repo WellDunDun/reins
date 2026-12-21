@@ -13,7 +13,7 @@ import { deduplicateEpisodes } from "./pruning";
 export const DEFAULT_CACHE_PATH = join(homedir(), ".reins", "trace-index.json");
 
 interface TraceCacheFile {
-  version: 9;
+  version: 10;
   updated_at: string;
   episodes: Record<string, TraceEpisode>;
 }
@@ -95,12 +95,12 @@ const isTraceEpisode = Schema.is(TraceEpisodeSchema);
 
 export function loadTraceCache(cachePath = DEFAULT_CACHE_PATH): TraceCacheFile {
   if (!existsSync(cachePath)) {
-    return { version: 9, updated_at: new Date().toISOString(), episodes: {} };
+    return { version: 10, updated_at: new Date().toISOString(), episodes: {} };
   }
   try {
     const parsed = parseJsonRecord(readFileSync(cachePath, "utf8"));
     const episodesRecord = asRecord(parsed?.episodes);
-    if (parsed?.version === 9 && episodesRecord) {
+    if (parsed?.version === 10 && episodesRecord) {
       const episodes: Record<string, TraceEpisode> = {};
       for (const [key, value] of Object.entries(episodesRecord)) {
         if (isTraceEpisode(value)) {
@@ -108,7 +108,7 @@ export function loadTraceCache(cachePath = DEFAULT_CACHE_PATH): TraceCacheFile {
         }
       }
       return {
-        version: 9,
+        version: 10,
         updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : new Date().toISOString(),
         episodes,
       };
@@ -116,7 +116,7 @@ export function loadTraceCache(cachePath = DEFAULT_CACHE_PATH): TraceCacheFile {
   } catch {
     // rebuild cache on corrupt file
   }
-  return { version: 9, updated_at: new Date().toISOString(), episodes: {} };
+  return { version: 10, updated_at: new Date().toISOString(), episodes: {} };
 }
 
 export function saveTraceCache(cache: TraceCacheFile, cachePath = DEFAULT_CACHE_PATH): void {
@@ -143,7 +143,7 @@ export function syncTraceIndex(options?: SyncTraceOptions): {
   const cachePath = options?.cachePath ?? DEFAULT_CACHE_PATH;
   const persist = options?.persist !== false;
   const cache: TraceCacheFile =
-    persist && !options?.force ? loadTraceCache(cachePath) : { version: 9, updated_at: "", episodes: {} };
+    persist && !options?.force ? loadTraceCache(cachePath) : { version: 10, updated_at: "", episodes: {} };
 
   const harness = options?.harness ?? "auto";
   const sources = options?.perHarness && !options.sourceDir && harness === "auto" ? HARNESS_NAMES : [harness];

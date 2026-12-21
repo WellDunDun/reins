@@ -161,6 +161,7 @@ export function canonicalProjectName(cwd: string): string {
   const normalized = cwd.replaceAll('\\', "/").replace(/\/+$/, "");
 
   const patterns: Array<RegExp> = [
+    /\/\.t3\/worktrees\/(?:GitHub|Projects|Workspaces|Repos|Code)\/[^/]+\/([^/]+)(?:\/|$)/i,
     /\/\.t3\/worktrees\/([^/]+)(?:\/|$)/,
     /\/\.codex\/worktrees\/[^/]+\/([^/]+)(?:\/|$)/,
     /\/\.cursor\/worktrees\/([^/]+)(?:\/|$)/,
@@ -183,6 +184,7 @@ export function canonicalProjectName(cwd: string): string {
 }
 
 const WORKTREE_PATTERNS: Array<RegExp> = [
+  /\/\.t3\/worktrees\/(?:GitHub|Projects|Workspaces|Repos|Code)\/[^/]+\/([^/]+)(?:\/|$)/i,
   /\/\.t3\/worktrees\/([^/]+)(?:\/|$)/,
   /\/\.codex\/worktrees\/[^/]+\/([^/]+)(?:\/|$)/,
   /\/\.cursor\/worktrees\/([^/]+)(?:\/|$)/,
@@ -1646,9 +1648,7 @@ function finalizeEpisode(input: EpisodeBuildInput): TraceEpisode | null {
   if (events.length === 0 && userMessages.length === 0) {return null;}
 
   const executionCwd = initialCwd;
-  const cwd = initialCwd && !SCRATCH_CWD_RE.test(initialCwd)
-    ? initialCwd
-    : resolveDominantRepoCwd(initialCwd, events.flatMap(rawWorkspacePaths));
+  const cwd = resolveDominantRepoCwd(initialCwd, events.flatMap(rawWorkspacePaths));
   const projectFromCwd = canonicalProjectName(cwd);
   const project = projectFromCwd !== "unknown" ? projectFromCwd : canonicalProjectName(fallbackProject ?? "");
   const eligibleGoal = userMessages.find((m) => isIntentEligible(m.text))?.text ?? userMessages[0]?.text ?? "";
@@ -1700,7 +1700,7 @@ function finalizeEpisode(input: EpisodeBuildInput): TraceEpisode | null {
 }
 
 const INTERNAL_HARNESS_PATH_RE =
-  /^(?:\/(?:tmp|var\/folders|dev)(?:\/|$))|(?:^|\/)(?:\.gemini|\.t3\/userdata|\.claude|\.codex|\.cursor|\.pi|\.opencode|\.reins)(?:\/|$)/i;
+  /^(?:\/(?:tmp|private\/tmp|var\/folders|private\/var\/folders|dev)(?:\/|$))|(?:^|\/)(?:\.gemini|\.t3\/userdata|\.claude|\.codex|\.cursor|\.pi|\.opencode|\.reins)(?:\/|$)/i;
 
 function findEnclosingGitRoot(startDir: string): string {
   const home = homedir();
@@ -1729,6 +1729,7 @@ function inferWorkspaceRootFromPath(rawPath: string): string {
   if (gitRoot) {return gitRoot;}
   const repoRoots: Array<RegExp> = [
     /^(.+?\/Documents\/GitHub\/[^/]+)(?:\/|$)/,
+    /^(.+?\/\.t3\/worktrees\/(?:GitHub|Projects|Workspaces|Repos|Code)\/[^/]+\/[^/]+)(?:\/|$)/i,
     /^(.+?\/\.t3\/worktrees\/[^/]+(?:\/[^/]+)?)(?:\/|$)/,
     /^(.+?\/\.codex\/worktrees\/[^/]+\/[^/]+)(?:\/|$)/,
     /^(.+?\/\.cursor\/worktrees\/[^/]+\/[^/]+)(?:\/|$)/,
@@ -1742,39 +1743,67 @@ function inferWorkspaceRootFromPath(rawPath: string): string {
   return candidateDir;
 }
 
-const SCRATCH_CWD_RE = /^(?:\/(?:tmp|private\/tmp|var\/folders)(?:\/|$))|(?:^|\/)\.t3\/scratch(?:\/|$)/i;
+const SCRATCH_CWD_RE =
+  /^(?:\/(?:tmp|private\/tmp|var\/folders|private\/var\/folders)(?:\/|$))|(?:^|\/)\.t3\/(?:scratch|userdata)(?:\/|$)/i;
+const CONTAINER_CWD_RE = /(?:^|\/)(?:Documents\/GitHub|GitHub|Documents|Desktop|Projects|Workspaces|Repos|Code)$/i;
+
+function expandTildePath(raw: string): string {
+  if (raw.startsWith("~/") && HOME_DIR) {
+    return `${HOME_DIR}${raw.slice(1)}`;
+  }
+  return raw;
+}
 
 function rawWorkspacePaths({ args, toolName, inputText }: ToolEvent): Array<string> {
   const paths: Array<string> = [];
   for (const key of ["file_path", "filePath", "path", "Path", "TargetFile", "AbsolutePath", "SearchPath"]) {
     const value = args?.[key];
-    if (typeof value === "string" && value.startsWith("/")) {paths.push(value);}
+    if (typeof value === "string" && (value.startsWith("/") || value.startsWith("~/"))) {
+      paths.push(expandTildePath(value));
+    }
   }
   for (const key of ["target_directory", "SearchDirectory", "DirectoryPath", "workdir", "cwd", "Cwd"]) {
     const value = args?.[key];
-    if (typeof value === "string" && value.startsWith("/")) {paths.push(value + "/");}
+    if (typeof value === "string" && (value.startsWith("/") || value.startsWith("~/"))) {
+      paths.push(expandTildePath(value) + "/");
+    }
   }
   if (FILE_PATH_TOOLS.has(toolName)) {
-    if (!paths.length && inputText.startsWith("/")) {paths.push(inputText);}
+    if (!paths.length && (inputText.startsWith("/") || inputText.startsWith("~/"))) {
+      paths.push(expandTildePath(inputText));
+    }
   } else if (!paths.length || SHELL_TOOLS.has(toolName) || toolName === "apply_patch") {
     // Inspect original inputs before files_touched loses absolute prefixes and repeated paths.
-    const absolute = /(?:^|[\s=;(:])(?:(cd)\s+(?:--\s+)?)?(?:"(\/[^"\n]+)"|'(\/[^'\n]+)'|(\/[^\s"'&;|)<>]+))/g;
+    const absolute = /(?:^|[\s=;(:])(?:(cd)\s+(?:--\s+)?)?(?:"((?:\/|~\/)[^"\n]+)"|'((?:\/|~\/)[^'\n]+)'|((?:\/|~\/)[^\s"'&;|)<>]+))/g;
     for (const match of inputText.matchAll(absolute)) {
-      const path = match[2] ?? match[3] ?? match[4];
-      if (path.startsWith("//")) {continue;}
-      if (match[1]) {paths.push(path + "/");}
-      else if (/\.[\w-]+$|\/Documents\/GitHub\//.test(path)) {paths.push(path);}
+      const rawPath = match[2] ?? match[3] ?? match[4];
+      if (!rawPath || rawPath.startsWith("//")) {continue;}
+      const expanded = expandTildePath(rawPath);
+      if (match[1]) {paths.push(expanded + "/");}
+      else if (/\.[\w-]+$|\/Documents\/GitHub\//.test(expanded)) {paths.push(expanded);}
     }
   }
   return paths;
 }
 
 export function resolveDominantRepoCwd(initialCwd: string, rawPaths: ReadonlyArray<string>): string {
-  if (initialCwd && !SCRATCH_CWD_RE.test(initialCwd)) {return initialCwd;}
+  const normalizedInitial = expandTildePath(initialCwd).replaceAll("\\", "/").replace(/\/+$/, "");
+  const isScratch = !normalizedInitial || SCRATCH_CWD_RE.test(normalizedInitial);
+  const isHome = Boolean(HOME_DIR && normalizedInitial === HOME_DIR.replaceAll("\\", "/").replace(/\/+$/, ""));
+  const hasGit = normalizedInitial ? Boolean(findEnclosingGitRoot(normalizedInitial)) : false;
+  const isContainer = !isScratch && !hasGit && (isHome || CONTAINER_CWD_RE.test(normalizedInitial));
+  const isNonGitParent = !isScratch && !isContainer && !hasGit && Boolean(normalizedInitial) && existsSync(normalizedInitial);
+
+  if (!isScratch && !isContainer && !isNonGitParent) {return initialCwd;}
+
   const counts = new Map<string, number>();
   for (const path of rawPaths) {
-    const root = inferWorkspaceRootFromPath(path);
-    if (!root || root === "/" || SCRATCH_CWD_RE.test(root)) {continue;}
+    const root = inferWorkspaceRootFromPath(expandTildePath(path)).replaceAll("\\", "/").replace(/\/+$/, "");
+    if (!root || root === "/" || root === normalizedInitial || SCRATCH_CWD_RE.test(root)) {continue;}
+    if (CONTAINER_CWD_RE.test(root) && !findEnclosingGitRoot(root)) {continue;}
+    if (isNonGitParent) {
+      if (!root.startsWith(`${normalizedInitial}/`) || !findEnclosingGitRoot(root)) {continue;}
+    }
     counts.set(root, (counts.get(root) ?? 0) + 1);
   }
   let best = initialCwd;

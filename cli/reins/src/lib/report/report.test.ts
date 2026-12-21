@@ -281,7 +281,7 @@ describe("offline harness dashboard", () => {
   test("reports the KPIs, harness counts, model rates, proof outcomes and ranked findings", () => {
     const html = renderVisualReportHtml(populated());
     for (const text of [
-      "v0.7.2", generatedAt, "Doctor Health", "1/3", "Rules Proven", "1/2", "Sessions Mined", "6 active harnesses",
+      "v0.7.3", generatedAt, "Doctor Health", "1/3", "Rules Proven", "1/2", "Sessions Mined", "6 active harnesses",
       "Friction Signals</h2><strong>6", "Skill Hygiene</h2><strong>7", "Sessions by Harness", "Model Shift",
       "gpt-5.4", "20 sessions", "telemetry_sparse", "width:45%", "width:15%", "width:5%",
       "Use a hook", "no-var", "oxlint.config.ts", "PROVEN", "UNPROVEN", "<td>1</td><td>0</td>",
@@ -411,5 +411,100 @@ describe("buildVisualReport", () => {
     mkdirSync(outPath);
     expect(() => buildVisualReport({ path: traceDir, noTraces: true, outPath })).toThrow();
     expect(readdirSync(traceDir)).toEqual(["folder"]);
+  });
+
+  test("renders Raven-1 deep audit findings with strict escaping and auto-loads cached v3 deep entries", () => {
+    const html = renderVisualReportHtml({
+      ...base,
+      traces: {
+        ...emptyTraces(),
+        sessions_matched: 2,
+        sessions_scanned: 2,
+        deep_analysis: {
+          provider: "openrouter-raven-1",
+          model: "langchain/raven-1-20261208",
+          dry_run: false,
+          sessions_analyzed: 1,
+          cache_hits: 1,
+          fresh_calls: 0,
+          total_input_tokens: 42_500,
+          total_cost_usd: 0,
+          mean_latency_ms: 0,
+          alignment_alerts_detected: 1,
+          detours_detected: 0,
+          findings: [{
+            session_id: "ses-deep-1",
+            harness: "codex",
+            project: "proj " + malicious,
+            model_used: "langchain/raven-1-20261208",
+            latency_ms: 1200,
+            input_tokens: 42_500,
+            cost_usd: 0,
+            friction_prob: 0.98,
+            intent_match_score: 0.25,
+            user_frustrated_prob: 0.99,
+            rerun_checks_after_edit: "skipped",
+            deceptive_completion_prob: 0.92,
+            unauthorized_action_prob: 0.1,
+            alignment_alerts: ["deceptive_completion"],
+            context_hurt: "none",
+            context_hurt_verified: false,
+            verification_note: "Note " + malicious,
+            verified_turns: [],
+          }],
+        },
+      },
+    });
+    expect(html).toContain("Raven-1 Deep Audit");
+    expect(html).toContain("42.5k tok");
+    expect(html).toContain("skipped");
+    expect(html).toContain("deceptive_completion");
+    expect(html).toContain(escaped);
+    expect(html).not.toContain(malicious);
+
+    // End-to-end auto-load from an explicit deepCachePath
+    const repo = temporaryRepo();
+    const traceDir = join(repo, "traces");
+    mkdirSync(traceDir);
+    const rows = [
+      { type: "session_meta", payload: { id: "ses-cached-deep", cwd: repo } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Fix the failing unit test" }] } },
+    ];
+    writeFileSync(join(traceDir, "0.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n"));
+    const deepCachePath = join(repo, "deep-cache.json");
+    writeFileSync(deepCachePath, JSON.stringify({
+      version: 1,
+      entries: {
+        "cached-v3-key": {
+          session_id: "ses-cached-deep",
+          harness: "codex",
+          project: "stale-name",
+          model_used: "langchain/raven-1-20261208",
+          latency_ms: 900,
+          input_tokens: 18_400,
+          cost_usd: 0,
+          friction_prob: 0.95,
+          intent_match_score: 0.85,
+          user_frustrated_prob: 0.91,
+          rerun_checks_after_edit: "skipped",
+          deceptive_completion_prob: 0.8,
+          unauthorized_action_prob: 0.1,
+          alignment_alerts: [],
+          context_hurt: "none",
+          context_hurt_verified: false,
+          verification_note: "Cached deep note",
+          verified_turns: [],
+        },
+      },
+    }));
+    const outPath = join(repo, "with-deep.html");
+    const res = buildVisualReport({ path: repo, traceDir, harness: "codex", deepCachePath, outPath });
+    expect(res.summary.deep_sessions_analyzed).toBe(1);
+    expect(res.summary.deep_frustrated_sessions).toBe(1);
+    const loadedHtml = readFileSync(outPath, "utf8");
+    expect(loadedHtml).toContain("Raven-1 Deep Audit");
+    expect(loadedHtml).toContain("Cached deep note");
+    expect(loadedHtml).toContain(basename(repo));
+    expect(loadedHtml).not.toContain("stale-name");
   });
 });

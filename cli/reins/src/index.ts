@@ -12,7 +12,7 @@ import { renderTracesMarkdown } from "./lib/traces/analyzer";
 import { HARNESS_NAMES } from "./lib/types";
 import type { HarnessName } from "./lib/types";
 
-const VERSION = "0.7.2";
+const VERSION = "0.7.3";
 
 const harnessFlag = Flag.Literals("harness", ["auto", ...HARNESS_NAMES] as const).pipe(
   Flag.withDefault("auto" as "auto" | HarnessName),
@@ -351,6 +351,10 @@ const reportCommand = Command.make(
     open: Flag.Boolean("open").pipe(Flag.withDefault(false), Flag.withDescription("Open the generated HTML report in your browser")),
     noTraces: Flag.Boolean("no-traces").pipe(Flag.withDefault(false), Flag.withDescription("Skip local trace scanning")),
     trustConfig: trustConfigFlag,
+    deep: Flag.Boolean("deep").pipe(Flag.withDefault(false), Flag.withDescription("Run opt-in Raven-1 deep audit before rendering the report")),
+    allowExternal: Flag.Boolean("allow-external").pipe(Flag.withDefault(false), Flag.withDescription("Explicit consent to send scrubbed turns to OpenRouter")),
+    deepLimit: Flag.Int("deep-limit").pipe(Flag.withDefault(10), Flag.withDescription("Max sessions for --deep Raven-1 audit (default: 10, max: 100)")),
+    model: optionalText("model"),
     limit: limitFlag(500, "Max trace files to scan (default: 500)"),
     harness: harnessFlag,
     dir: dirFlag,
@@ -358,7 +362,7 @@ const reportCommand = Command.make(
     ledgerPath: optionalText("ledger"),
     suppressionsPath: optionalText("suppressions"),
   },
-  ({ path, all, out, open, noTraces, trustConfig, limit, harness, dir, cache, ledgerPath, suppressionsPath }) =>
+  ({ path, all, out, open, noTraces, trustConfig, deep, allowExternal, deepLimit, model, limit, harness, dir, cache, ledgerPath, suppressionsPath }) =>
     Effect.gen(function* () {
       const engine = yield* HarnessEngine;
       const result = yield* engine.report({
@@ -367,6 +371,10 @@ const reportCommand = Command.make(
         outPath: Option.getOrUndefined(out),
         noTraces,
         trustConfig,
+        deep,
+        allowExternal,
+        deepLimit: deepLimit > 0 ? deepLimit : 10,
+        model,
         limit: limit > 0 ? limit : 500,
         harness,
         traceDir: Option.getOrUndefined(dir),
