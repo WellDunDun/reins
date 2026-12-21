@@ -172,6 +172,7 @@ export interface DeepSessionFinding {
   context_hurt_verified: boolean;
   verification_note: string;
   verified_turns: Array<DeepSpanCheck>;
+  cached?: boolean;
 }
 
 export interface DeepAnalysisReport {
@@ -179,6 +180,9 @@ export interface DeepAnalysisReport {
   model: string;
   dry_run: boolean;
   sessions_analyzed: number;
+  cache_hits?: number;
+  fresh_calls?: number;
+  cache_path?: string;
   total_input_tokens: number;
   total_cost_usd: number | null;
   mean_latency_ms: number;

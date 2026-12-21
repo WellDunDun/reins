@@ -289,4 +289,93 @@ describe("Raven evidence isolation", () => {
     expect(full.scrubbed_preview?.[0].sample_turns).toHaveLength(12);
     expect(full.scrubbed_preview?.[0].sample_turns[11]).toContain("[REDACTED_EMAIL]");
   });
+
+  test("skips guardian-only JSON approval traces and falls back to keychain lookup", async () => {
+    const guardian = episode(0);
+    guardian.session_id = "guardian-1";
+    guardian.goal = "";
+    guardian.timeline_turns = [
+      { kind: "message", role: "assistant", text: '{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"safe"}' },
+    ];
+    const real = episode(1);
+    real.session_id = "real-1";
+    real.skills_invoked = ["runner"];
+
+    const preview = await runDeepAnalysis([guardian, real], { dryRun: true, limit: 2 });
+    expect(preview.scrubbed_preview?.map((p) => p.session_id)).toEqual(["real-1"]);
+
+    let seenAuth = "";
+    const previous = process.env.OPENROUTER_API_KEY;
+    delete process.env.OPENROUTER_API_KEY;
+    try {
+      await runDeepAnalysis([real], {
+        allowExternal: true,
+        readKeychain: (service) => service === "OPENROUTER_API_KEY" ? "sk-or-keychain-test" : undefined,
+        fetchFn: (_url, init) => {
+          seenAuth = new Headers(init?.headers).get("authorization") ?? "";
+          return Promise.resolve(Response.json({ answers: {} }));
+        },
+      });
+    } finally {
+      if (previous !== undefined) {process.env.OPENROUTER_API_KEY = previous;}
+    }
+    expect(seenAuth).toBe("Bearer sk-or-keychain-test");
+  });
+
+  test("verifies failed SKILL.md tool loads and caches deep findings on disk without re-scoring", async () => {
+    const ep = episode(0);
+    ep.session_id = "skill-fail-1";
+    ep.goal = "";
+    ep.timeline_turns = [
+      { kind: "message", role: "user", text: "Check SEO rankings" },
+      { kind: "tool_fail", role: "assistant", text: "exec(cat skills/seo-audit/SKILL.md -> failed)" },
+    ];
+    const dir = mkdtempSync(join(tmpdir(), "reins-deep-cache-"));
+    const deepCachePath = join(dir, "deep-cache.json");
+    let calls = 0;
+    try {
+      const fetchFn = () => {
+        calls++;
+        const turnText = "[TOOL FAIL] exec(cat skills/seo-audit/SKILL.md -> failed)";
+        return Promise.resolve(Response.json({
+          usage: { input_tokens: 420, cost: 0 },
+          answers: {
+            context_hurt: {
+              choice: "instruction_failed",
+              evidence: [{ text: turnText, sources: [{ path: [1, "content"], start: 0, end: turnText.length }] }],
+            },
+            friction: { noul: 0.9 },
+            intent_match: { score: 1.0 },
+          },
+        }));
+      };
+      const first = await runDeepAnalysis([ep], { apiKey: "test", allowExternal: true, fetchFn, deepCachePath });
+      expect(calls).toBe(1);
+      expect(first.detours_detected).toBe(1);
+      expect(first.findings[0].context_hurt_verified).toBe(true);
+      expect(first.cache_hits).toBe(0);
+      expect(first.fresh_calls).toBe(1);
+      expect(statSync(deepCachePath).mode & 0o777).toBe(0o600);
+
+      // Second run serves from cache without calling fetchFn or even requiring an API key.
+      const second = await runDeepAnalysis([ep], { allowExternal: true, fetchFn, deepCachePath, readKeychain: () => undefined });
+      expect(calls).toBe(1);
+      expect(second.cache_hits).toBe(1);
+      expect(second.fresh_calls).toBe(0);
+      expect(second.findings[0].cached).toBe(true);
+      expect(second.detours_detected).toBe(1);
+
+      // Adding a new turn invalidates the cache key and triggers a fresh call.
+      const grown = {
+        ...ep,
+        timeline_turns: [...(ep.timeline_turns ?? []), { kind: "message" as const, role: "user" as const, text: "Try again" }],
+      };
+      const third = await runDeepAnalysis([grown], { apiKey: "test", allowExternal: true, fetchFn, deepCachePath });
+      expect(calls).toBe(2);
+      expect(third.cache_hits).toBe(0);
+      expect(third.fresh_calls).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

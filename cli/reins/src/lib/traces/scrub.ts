@@ -255,5 +255,10 @@ export function buildDeepState(episode: TraceEpisode, maxTurns = 55): Array<Deep
  * Used to suppress hallucinated `context_hurt` attributions when no context was loaded.
  */
 export function hasContextTurn(state: Array<DeepStateMessage>): boolean {
-  return state.some((m) => m.role === "assistant" && /^\[(?:SKILL|INSTRUCTION)\]\s/.test(m.content));
+  return state.some(
+    (m) =>
+      m.role === "assistant" &&
+      (/^\[(?:SKILL|INSTRUCTION)\]\s/.test(m.content) ||
+        (/^\[TOOL (?:OK|FAIL)\]\s/.test(m.content) && /\b(?:SKILL|AGENTS|CLAUDE)\.md\b/i.test(m.content))),
+  );
 }
