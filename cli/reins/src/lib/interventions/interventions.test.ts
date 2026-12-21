@@ -358,13 +358,51 @@ describe("Raven evidence isolation", () => {
       expect(first.fresh_calls).toBe(1);
       expect(statSync(deepCachePath).mode & 0o777).toBe(0o600);
 
-      // Second run serves from cache without calling fetchFn or even requiring an API key.
-      const second = await runDeepAnalysis([ep], { allowExternal: true, fetchFn, deepCachePath, readKeychain: () => undefined });
+      // Second run serves from cache without calling fetchFn or keychain lookup.
+      let keychainCalls = 0;
+      const second = await runDeepAnalysis([ep], {
+        allowExternal: true,
+        fetchFn,
+        deepCachePath,
+        readKeychain: () => {
+          keychainCalls++;
+          return undefined;
+        },
+      });
       expect(calls).toBe(1);
+      expect(keychainCalls).toBe(0);
       expect(second.cache_hits).toBe(1);
       expect(second.fresh_calls).toBe(0);
       expect(second.findings[0].cached).toBe(true);
       expect(second.detours_detected).toBe(1);
+
+      // Failed rm AGENTS.md is not treated as instruction loading.
+      const deleteEp = {
+        ...ep,
+        session_id: "delete-agents-1",
+        timeline_turns: [
+          { kind: "message" as const, role: "user" as const, text: "Clean workspace" },
+          { kind: "tool_fail" as const, role: "assistant" as const, text: "exec(rm AGENTS.md -> failed)" },
+        ],
+      };
+      const deleteReport = await runDeepAnalysis([deleteEp], {
+        apiKey: "test",
+        allowExternal: true,
+        persistCache: false,
+        fetchFn: () => {
+          const turnText = "[TOOL FAIL] exec(rm AGENTS.md -> failed)";
+          return Promise.resolve(Response.json({
+            answers: {
+              context_hurt: {
+                choice: "instruction_failed",
+                evidence: [{ text: turnText, sources: [{ path: [1, "content"], start: 0, end: turnText.length }] }],
+              },
+            },
+          }));
+        },
+      });
+      expect(deleteReport.detours_detected).toBe(0);
+      expect(deleteReport.findings[0].context_hurt_verified).toBe(false);
 
       // Adding a new turn invalidates the cache key and triggers a fresh call.
       const grown = {

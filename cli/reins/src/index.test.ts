@@ -2221,7 +2221,9 @@ describe("Effect services and persistence", () => {
     expect(error._tag).toBe("PrivacyGateError");
     expect(calls).toBe(0);
     const report = await Effect.runPromise(
-      runDeepAnalysisEffect(episodes, { allowExternal: true, apiKey: "test-key" }).pipe(Effect.provide(layer)),
+      runDeepAnalysisEffect(episodes, { allowExternal: true, apiKey: "test-key", persistCache: false }).pipe(
+        Effect.provide(layer),
+      ),
     );
     expect(calls).toBe(1);
     expect(report.sessions_analyzed).toBe(1);

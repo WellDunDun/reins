@@ -254,11 +254,13 @@ export function buildDeepState(episode: TraceEpisode, maxTurns = 55): Array<Deep
  * Local ground-truth check: did this trace actually load an instruction file or skill?
  * Used to suppress hallucinated `context_hurt` attributions when no context was loaded.
  */
+const CONTEXT_READ_TOOL_RE =
+  /^\[TOOL (?:OK|FAIL)\]\s+(?:(?:read|read_file|view_file|load_skill|skill)\([^)]*\b(?:SKILL|AGENTS|CLAUDE)\.md\b|(?:exec|exec_command|shell|bash)\([^)]*\b(?:cat|head|tail|sed|nl|less|more|bat|awk|grep|rg)\b[^)]*\b(?:SKILL|AGENTS|CLAUDE)\.md\b)/i;
+
 export function hasContextTurn(state: Array<DeepStateMessage>): boolean {
   return state.some(
     (m) =>
       m.role === "assistant" &&
-      (/^\[(?:SKILL|INSTRUCTION)\]\s/.test(m.content) ||
-        (/^\[TOOL (?:OK|FAIL)\]\s/.test(m.content) && /\b(?:SKILL|AGENTS|CLAUDE)\.md\b/i.test(m.content))),
+      (/^\[(?:SKILL|INSTRUCTION)\]\s/.test(m.content) || CONTEXT_READ_TOOL_RE.test(m.content)),
   );
 }

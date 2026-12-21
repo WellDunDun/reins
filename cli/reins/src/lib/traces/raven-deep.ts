@@ -166,13 +166,15 @@ function readMacKeychainSecret(service: string): string | undefined {
   return value || undefined;
 }
 
-function isGuardianOnlyState(state: ReadonlyArray<DeepStateMessage>): boolean {
+function isGuardianOnlyState(episode: TraceEpisode, state: ReadonlyArray<DeepStateMessage>): boolean {
   if (state.length === 0) {return true;}
+  if (episode.harness !== "codex") {return false;}
   const assistantTurns = state.filter((m) => m.role === "assistant");
   if (assistantTurns.length === 0) {return false;}
   return assistantTurns.every(
     (m) =>
       /^\s*\{\s*"risk_level"\s*:/.test(m.content) &&
+      m.content.includes('"user_authorization"') &&
       m.content.includes('"outcome"'),
   );
 }
@@ -293,7 +295,7 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
   for (const episode of ranked) {
     if (prepared.length >= limit) {break;}
     const state = buildDeepState(episode);
-    if (state.length > 0 && !isGuardianOnlyState(state)) {
+    if (state.length > 0 && !isGuardianOnlyState(episode, state)) {
       prepared.push({ episode, state });
     }
   }
@@ -337,14 +339,17 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
   });
   const needsApi = pending.some((item) => !item.cached);
 
-  const envKey = process.env.OPENROUTER_API_KEY;
-  const resolveKeychain = options.readKeychain ?? (options.fetchFn ? undefined : readMacKeychainSecret);
-  const apiKey =
-    options.apiKey ??
-    (envKey || undefined) ??
-    (envKey === "" ? undefined : resolveKeychain?.("OPENROUTER_API_KEY"));
-  if (needsApi && !apiKey) {
-    return yield* new MissingApiKeyError({ envVar: "OPENROUTER_API_KEY" });
+  let apiKey: string | undefined;
+  if (needsApi) {
+    const envKey = process.env.OPENROUTER_API_KEY;
+    const resolveKeychain = options.readKeychain ?? (options.fetchFn ? undefined : readMacKeychainSecret);
+    apiKey =
+      options.apiKey ??
+      (envKey || undefined) ??
+      (envKey === "" ? undefined : resolveKeychain?.("OPENROUTER_API_KEY"));
+    if (!apiKey) {
+      return yield* new MissingApiKeyError({ envVar: "OPENROUTER_API_KEY" });
+    }
   }
 
   const client = yield* RavenClient;
@@ -355,6 +360,7 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
   let totalLatency = 0;
   let cacheHits = 0;
   let freshCalls = 0;
+  let cacheSaved = Boolean(cachePath && existsSync(cachePath));
 
   for (const { episode, state, key, cached } of pending) {
     if (cached) {
@@ -456,12 +462,8 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
     findings.push(finding);
     if (cachePath) {
       cache.set(key, finding);
+      cacheSaved = saveDeepCache(cachePath, cache);
     }
-  }
-
-  let cacheSaved = Boolean(cachePath);
-  if (cachePath && freshCalls > 0) {
-    cacheSaved = saveDeepCache(cachePath, cache);
   }
 
   return {
