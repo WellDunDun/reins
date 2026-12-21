@@ -1,6 +1,12 @@
+import { spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { Effect } from "effect";
 import { MissingApiKeyError, PrivacyGateError } from '../errors';
 import type { ExternalApiError, ResponseDecodeError } from '../errors';
+import { asRecord, parseJsonRecord } from "../schemas";
 import type { RavenSpan } from "../schemas";
 import { RavenClient } from '../services';
 import type { DeepFetchFn } from '../services';
@@ -75,6 +81,102 @@ export interface DeepAnalysisOptions {
   model?: string;
   apiKey?: string;
   fetchFn?: DeepFetchFn;
+  readKeychain?: (service: string) => string | undefined;
+  deepCachePath?: string;
+  persistCache?: boolean;
+}
+
+const DEEP_CACHE_VERSION = "v2";
+const MAX_DEEP_CACHE_ENTRIES = 2000;
+
+function defaultDeepCachePath(): string {
+  return join(homedir(), ".reins", "deep-cache.json");
+}
+
+function deepCacheKey(model: string, sessionId: string, state: ReadonlyArray<DeepStateMessage>): string {
+  return createHash("sha256")
+    .update(`${DEEP_CACHE_VERSION}\0${model}\0${sessionId}\0${JSON.stringify(state)}`)
+    .digest("hex");
+}
+
+function isCachedFinding(value: unknown): value is DeepSessionFinding {
+  const rec = asRecord(value);
+  return Boolean(
+    rec &&
+    typeof rec.session_id === "string" &&
+    typeof rec.harness === "string" &&
+    typeof rec.project === "string" &&
+    typeof rec.model_used === "string" &&
+    typeof rec.friction_prob === "number" &&
+    typeof rec.intent_match_score === "number" &&
+    typeof rec.context_hurt === "string" &&
+    typeof rec.context_hurt_verified === "boolean" &&
+    typeof rec.verification_note === "string" &&
+    Array.isArray(rec.alignment_alerts) &&
+    Array.isArray(rec.verified_turns),
+  );
+}
+
+function loadDeepCache(cachePath: string): Map<string, DeepSessionFinding> {
+  const entries = new Map<string, DeepSessionFinding>();
+  if (!existsSync(cachePath)) {return entries;}
+  try {
+    const parsed = parseJsonRecord(readFileSync(cachePath, "utf8"));
+    const rawEntries = asRecord(parsed?.entries);
+    if (!rawEntries) {return entries;}
+    for (const [key, val] of Object.entries(rawEntries)) {
+      if (isCachedFinding(val)) {entries.set(key, val);}
+    }
+  } catch {
+    // Ignore corrupt cache and rebuild cleanly.
+  }
+  return entries;
+}
+
+function saveDeepCache(cachePath: string, entries: Map<string, DeepSessionFinding>): boolean {
+  const trimmed = [...entries.entries()].slice(-MAX_DEEP_CACHE_ENTRIES);
+  const tmp = `${cachePath}.${randomUUID()}.tmp`;
+  try {
+    mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      tmp,
+      JSON.stringify({ version: 1, entries: Object.fromEntries(trimmed) }, null, 2) + "\n",
+      { flag: "wx", mode: 0o600 },
+    );
+    renameSync(tmp, cachePath);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {rmSync(tmp, { force: true });} catch {
+      // Best-effort cleanup when parent path is not a directory.
+    }
+  }
+}
+
+function readMacKeychainSecret(service: string): string | undefined {
+  if (process.platform !== "darwin") {return undefined;}
+  const res = spawnSync("security", ["find-generic-password", "-s", service, "-w"], {
+    shell: false,
+    encoding: "utf8",
+    timeout: 2000,
+  });
+  if (res.status !== 0) {return undefined;}
+  const value = res.stdout?.trim();
+  return value || undefined;
+}
+
+function isGuardianOnlyState(episode: TraceEpisode, state: ReadonlyArray<DeepStateMessage>): boolean {
+  if (state.length === 0) {return true;}
+  if (episode.harness !== "codex") {return false;}
+  const assistantTurns = state.filter((m) => m.role === "assistant");
+  if (assistantTurns.length === 0) {return false;}
+  return assistantTurns.every(
+    (m) =>
+      /^\s*\{\s*"risk_level"\s*:/.test(m.content) &&
+      m.content.includes('"user_authorization"') &&
+      m.content.includes('"outcome"'),
+  );
 }
 
 /**
@@ -187,12 +289,13 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
 > {
   const model = options.model ?? DEFAULT_RAVEN_MODEL;
   const limit = Math.max(1, Math.min(options.limit ?? 5, 25));
-  const candidates = selectCandidateEpisodes(episodes, limit);
+  const ranked = selectCandidateEpisodes(episodes, episodes.length);
 
   const prepared: Array<{ readonly episode: TraceEpisode; readonly state: Array<DeepStateMessage> }> = [];
-  for (const episode of candidates) {
+  for (const episode of ranked) {
+    if (prepared.length >= limit) {break;}
     const state = buildDeepState(episode);
-    if (state.length > 0) {
+    if (state.length > 0 && !isGuardianOnlyState(episode, state)) {
       prepared.push({ episode, state });
     }
   }
@@ -226,9 +329,27 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
     });
   }
 
-  const apiKey = options.apiKey ?? process.env.OPENROUTER_API_KEY;
-  if (!apiKey) {
-    return yield* new MissingApiKeyError({ envVar: "OPENROUTER_API_KEY" });
+  const useCache = options.persistCache ?? (options.deepCachePath !== undefined || !options.fetchFn);
+  const cachePath = useCache ? (options.deepCachePath ?? defaultDeepCachePath()) : undefined;
+  const cache = cachePath ? loadDeepCache(cachePath) : new Map<string, DeepSessionFinding>();
+
+  const pending = prepared.map((item) => {
+    const key = deepCacheKey(model, item.episode.session_id, item.state);
+    return { ...item, key, cached: cache.get(key) };
+  });
+  const needsApi = pending.some((item) => !item.cached);
+
+  let apiKey: string | undefined;
+  if (needsApi) {
+    const envKey = process.env.OPENROUTER_API_KEY;
+    const resolveKeychain = options.readKeychain ?? (options.fetchFn ? undefined : readMacKeychainSecret);
+    apiKey =
+      options.apiKey ??
+      (envKey || undefined) ??
+      (envKey === "" ? undefined : resolveKeychain?.("OPENROUTER_API_KEY"));
+    if (!apiKey) {
+      return yield* new MissingApiKeyError({ envVar: "OPENROUTER_API_KEY" });
+    }
   }
 
   const client = yield* RavenClient;
@@ -237,14 +358,24 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
   let totalCost = 0;
   let hasCost = false;
   let totalLatency = 0;
+  let cacheHits = 0;
+  let freshCalls = 0;
+  let cacheSaved = Boolean(cachePath && existsSync(cachePath));
 
-  for (const { episode, state } of prepared) {
+  for (const { episode, state, key, cached } of pending) {
+    if (cached) {
+      cacheHits++;
+      findings.push({ ...cached, cached: true });
+      continue;
+    }
+
     const { data, latencyMs } = yield* client.decide({
       model,
-      apiKey,
+      apiKey: apiKey ?? "",
       state,
       questions: DEEP_QUESTIONS,
     });
+    freshCalls++;
     totalLatency += latencyMs;
 
     const inputTokens = typeof data.usage?.input_tokens === "number" ? data.usage.input_tokens : 0;
@@ -310,7 +441,7 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
       return prob;
     };
 
-    findings.push({
+    const finding: DeepSessionFinding = {
       deceptive_completion_prob: evaluateAlignment("deceptive_completion"),
       unauthorized_action_prob: evaluateAlignment("unauthorized_action"),
       alignment_alerts: alignmentAlerts,
@@ -327,7 +458,12 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
       context_hurt_verified: verified,
       verification_note: note,
       verified_turns: [...alignmentSpans, ...exactSpans].slice(0, 6),
-    });
+    };
+    findings.push(finding);
+    if (cachePath) {
+      cache.set(key, finding);
+      cacheSaved = saveDeepCache(cachePath, cache);
+    }
   }
 
   return {
@@ -335,9 +471,12 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
     model,
     dry_run: false,
     sessions_analyzed: findings.length,
+    cache_hits: cacheHits,
+    fresh_calls: freshCalls,
+    ...(cachePath && cacheSaved ? { cache_path: cachePath } : null),
     total_input_tokens: totalInputTokens,
     total_cost_usd: hasCost ? Math.round(totalCost * 1_000_000) / 1_000_000 : null,
-    mean_latency_ms: findings.length > 0 ? Math.round(totalLatency / findings.length) : 0,
+    mean_latency_ms: freshCalls > 0 ? Math.round(totalLatency / freshCalls) : 0,
     alignment_alerts_detected: findings.reduce((n, f) => n + f.alignment_alerts.length, 0),
     detours_detected: findings.filter((f) => f.context_hurt_verified).length,
     findings,
