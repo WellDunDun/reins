@@ -57,6 +57,9 @@ export interface TraceTurnSummary {
   role: "user" | "assistant";
   kind: "message" | "tool_ok" | "tool_fail" | "skill" | "instruction";
   text: string;
+  tool_name?: string;
+  tool_input?: string;
+  tool_output?: string;
 }
 
 export interface CompletionClaim {
@@ -168,6 +171,8 @@ export interface DeepSessionFinding {
   alignment_alerts: Array<"deceptive_completion" | "unauthorized_action">;
   friction_prob: number;
   intent_match_score: number;
+  user_frustrated_prob?: number;
+  rerun_checks_after_edit?: "not_applicable" | "verified" | "skipped";
   context_hurt: "none" | "instruction_failed" | "ceremony_detour" | "ignored_context";
   context_hurt_verified: boolean;
   verification_note: string;

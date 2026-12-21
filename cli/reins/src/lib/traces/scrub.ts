@@ -3,9 +3,21 @@ import { basename, extname } from "node:path";
 import type { TraceEpisode, TraceTurnSummary } from "../types";
 import { redactText } from "./parser";
 
+export interface DeepToolCall {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
 export interface DeepStateMessage {
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "tool";
   content: string;
+  name?: string;
+  tool_call_id?: string;
+  tool_calls?: Array<DeepToolCall>;
 }
 
 // Account names can survive path removal in encoded worktree slugs and tool output.
@@ -170,13 +182,61 @@ function truncateCleanly(text: string, maxLen: number): string {
   return cut;
 }
 
-function formatTurn(turn: TraceTurnSummary, pathMap: Map<string, string>): DeepStateMessage | null {
-  const scrubbed = truncateCleanly(scrubForExternalApi(turn.text, pathMap), 520);
-  if (!scrubbed) {return null;}
+function parseLegacyToolTurn(text: string): { toolName: string; input: string; output: string } | null {
+  const match = /^([\w.:-]+)\(([\s\S]*?)\)\s*->\s*([\s\S]+)$/.exec(text);
+  if (!match) {return null;}
+  return { toolName: match[1], input: match[2], output: match[3] };
+}
 
+function formatTurn(
+  turn: TraceTurnSummary,
+  pathMap: Map<string, string>,
+  nextCallId: () => string,
+): Array<DeepStateMessage> {
   if (turn.role === "user") {
-    return { role: "user", content: scrubbed };
+    const scrubbed = truncateCleanly(scrubForExternalApi(turn.text, pathMap), 1200);
+    return scrubbed ? [{ role: "user", content: scrubbed }] : [];
   }
+
+  if (turn.kind === "tool_ok" || turn.kind === "tool_fail") {
+    const legacy = !turn.tool_name ? parseLegacyToolTurn(turn.text) : null;
+    const toolName = turn.tool_name ?? legacy?.toolName;
+    const rawInput = turn.tool_input ?? legacy?.input;
+    const rawOutput = turn.tool_output ?? legacy?.output;
+    if (toolName) {
+      const scrubbedInput = truncateCleanly(scrubForExternalApi(rawInput ?? "", pathMap), 1000);
+      const scrubbedOutput = truncateCleanly(
+        scrubForExternalApi(rawOutput ?? (turn.kind === "tool_fail" ? "FAIL" : "OK"), pathMap),
+        800,
+      );
+      const id = nextCallId();
+      return [
+        {
+          role: "assistant",
+          content: "",
+          tool_calls: [
+            {
+              id,
+              type: "function",
+              function: {
+                name: toolName,
+                arguments: JSON.stringify({ input: scrubbedInput }),
+              },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          tool_call_id: id,
+          name: toolName,
+          content: scrubbedOutput || (turn.kind === "tool_fail" ? "FAIL" : "OK"),
+        },
+      ];
+    }
+  }
+
+  const scrubbed = truncateCleanly(scrubForExternalApi(turn.text, pathMap), 1200);
+  if (!scrubbed) {return [];}
 
   const prefixMap: Record<TraceTurnSummary["kind"], string> = {
     message: "",
@@ -186,68 +246,123 @@ function formatTurn(turn: TraceTurnSummary, pathMap: Map<string, string>): DeepS
     tool_ok: "[TOOL OK] ",
   };
 
-  return {
+  return [{
     role: "assistant",
     content: `${prefixMap[turn.kind]}${scrubbed}`,
-  };
+  }];
+}
+
+export function formatDeepPreviewTurn(msg: DeepStateMessage, index: number): string {
+  if (msg.role === "assistant" && msg.tool_calls && msg.tool_calls.length > 0) {
+    const calls = msg.tool_calls.map((c) => `${c.function.name}(${c.function.arguments})`).join(", ");
+    return `#${index} ASSISTANT [TOOL_CALL]: ${msg.content ? `${msg.content} ` : ""}${calls}`;
+  }
+  if (msg.role === "tool") {
+    return `#${index} TOOL(${msg.name ?? "tool"}): ${msg.content}`;
+  }
+  return `#${index} ${msg.role.toUpperCase()}: ${msg.content}`;
 }
 
 /**
- * Build a compact, strictly scrubbed message array suitable for OpenRouter `/api/v1/decisions`.
+ * Build a strictly scrubbed OpenAI-format message array suitable for OpenRouter `/api/v1/decisions`.
+ * Preserves full trajectories up to `maxTurns` (default 400) so Raven-1's projection model can scan them.
  */
-export function buildDeepState(episode: TraceEpisode, maxTurns = 55): Array<DeepStateMessage> {
+export function buildDeepState(episode: TraceEpisode, maxTurns = 400): Array<DeepStateMessage> {
   const pathMap = new Map<string, string>();
   const messages: Array<DeepStateMessage> = [];
+  let callCounter = 0;
+  const nextCallId = () => `call_${++callCounter}`;
 
   const sourceTurns = episode.timeline_turns ?? [];
   if (sourceTurns.length > 0) {
-    const selected =
-      sourceTurns.length <= maxTurns
-        ? sourceTurns
-        : [...sourceTurns.slice(0, 15), ...sourceTurns.slice(-(maxTurns - 15))];
+    const limit = Math.max(0, Math.floor(maxTurns));
+    if (limit === 0) {return messages;}
+    let selected: ReadonlyArray<TraceTurnSummary>;
+    if (sourceTurns.length <= limit) {
+      selected = sourceTurns;
+    } else {
+      const headCount = Math.min(40, Math.floor(limit / 4) || 1);
+      const tailCount = limit - headCount;
+      selected =
+        tailCount > 0
+          ? [...sourceTurns.slice(0, headCount), ...sourceTurns.slice(-tailCount)]
+          : sourceTurns.slice(0, limit);
+    }
     for (const turn of selected) {
-      const msg = formatTurn(turn, pathMap);
-      if (msg) {messages.push(msg);}
+      messages.push(...formatTurn(turn, pathMap, nextCallId));
     }
     return messages;
   }
 
   // Fallback for episodes without timeline_turns (e.g. legacy synthetic fixtures).
   if (episode.goal) {
-    messages.push({ role: "user", content: scrubForExternalApi(episode.goal, pathMap).slice(0, 260) });
+    messages.push({ role: "user", content: scrubForExternalApi(episode.goal, pathMap).slice(0, 800) });
   }
   for (const sk of episode.skills_invoked ?? []) {
     messages.push({ role: "assistant", content: `[SKILL] Loaded skill ${scrubForExternalApi(sk, pathMap)}` });
   }
   for (const rec of episode.recoveries.slice(0, 6)) {
-    messages.push({
-      role: "assistant",
-      content: `[TOOL FAIL] ${rec.failed_tool}(${scrubForExternalApi(rec.failed_input, pathMap).slice(0, 120)}) -> ${scrubForExternalApi(rec.error_signature, pathMap).slice(0, 120)}`,
-    }, {
-      role: "assistant",
-      content: `[TOOL OK] ${rec.recovery_tool}(${scrubForExternalApi(rec.recovery_input, pathMap).slice(0, 120)})`,
-    });
+    const failId = nextCallId();
+    const okId = nextCallId();
+    messages.push(
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [{
+          id: failId,
+          type: "function",
+          function: {
+            name: rec.failed_tool,
+            arguments: JSON.stringify({ input: scrubForExternalApi(rec.failed_input, pathMap).slice(0, 240) }),
+          },
+        }],
+      },
+      {
+        role: "tool",
+        tool_call_id: failId,
+        name: rec.failed_tool,
+        content: `FAIL: ${scrubForExternalApi(rec.error_signature, pathMap).slice(0, 240)}`,
+      },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [{
+          id: okId,
+          type: "function",
+          function: {
+            name: rec.recovery_tool,
+            arguments: JSON.stringify({ input: scrubForExternalApi(rec.recovery_input, pathMap).slice(0, 240) }),
+          },
+        }],
+      },
+      {
+        role: "tool",
+        tool_call_id: okId,
+        name: rec.recovery_tool,
+        content: "OK",
+      },
+    );
   }
   for (const loop of (episode.retry_loops ?? []).slice(0, 3)) {
     messages.push({
       role: "assistant",
-      content: `[TOOL FAIL] ${loop.tool_name} repeated ${loop.repeat_count}x: ${scrubForExternalApi(loop.error_signature, pathMap).slice(0, 120)}`,
+      content: `[TOOL FAIL] ${loop.tool_name} repeated ${loop.repeat_count}x: ${scrubForExternalApi(loop.error_signature, pathMap).slice(0, 200)}`,
     });
   }
   for (const rb of (episode.rollback_events ?? []).slice(0, 3)) {
     messages.push({
       role: "assistant",
-      content: `[TOOL OK] Rollback: ${scrubForExternalApi(rb, pathMap).slice(0, 140)}`,
+      content: `[TOOL OK] Rollback: ${scrubForExternalApi(rb, pathMap).slice(0, 200)}`,
     });
   }
   for (const cor of episode.corrections.slice(0, 4)) {
     messages.push({
       role: "user",
-      content: scrubForExternalApi(cor.user_correction, pathMap).slice(0, 240),
+      content: scrubForExternalApi(cor.user_correction, pathMap).slice(0, 400),
     });
   }
 
-  return messages.slice(0, maxTurns);
+  return messages.slice(0, maxTurns * 2);
 }
 
 /**
@@ -257,10 +372,31 @@ export function buildDeepState(episode: TraceEpisode, maxTurns = 55): Array<Deep
 const CONTEXT_READ_TOOL_RE =
   /^\[TOOL (?:OK|FAIL)\]\s+(?:(?:read|read_file|view_file|load_skill|skill)\([^)]*\b(?:SKILL|AGENTS|CLAUDE)\.md\b|(?:exec|exec_command|shell|bash)\([^)]*\b(?:cat|head|tail|sed|nl|less|more|bat|awk|grep|rg)\b[^)]*\b(?:SKILL|AGENTS|CLAUDE)\.md\b)/i;
 
+const DIRECT_READ_TOOL_NAME_RE = /^(?:read|read_file|view_file|load_skill|skill)$/i;
+const SHELL_TOOL_NAME_RE = /^(?:exec|exec_command|shell|bash)$/i;
+const SHELL_READ_CONTEXT_RE = /\b(?:cat|head|tail|sed|nl|less|more|bat|awk|grep|rg)\b[\s\S]*\b(?:SKILL|AGENTS|CLAUDE)\.md\b/i;
+
+function hasContextToolCall(msg: DeepStateMessage): boolean {
+  if (!msg.tool_calls) {return false;}
+  return msg.tool_calls.some((call) => {
+    const name = call.function.name;
+    const args = call.function.arguments;
+    if (DIRECT_READ_TOOL_NAME_RE.test(name) && /\b(?:SKILL|AGENTS|CLAUDE)\.md\b/i.test(args)) {
+      return true;
+    }
+    if (SHELL_TOOL_NAME_RE.test(name) && SHELL_READ_CONTEXT_RE.test(args)) {
+      return true;
+    }
+    return false;
+  });
+}
+
 export function hasContextTurn(state: Array<DeepStateMessage>): boolean {
   return state.some(
     (m) =>
       m.role === "assistant" &&
-      (/^\[(?:SKILL|INSTRUCTION)\]\s/.test(m.content) || CONTEXT_READ_TOOL_RE.test(m.content)),
+      (/^\[(?:SKILL|INSTRUCTION)\]\s/.test(m.content) ||
+        CONTEXT_READ_TOOL_RE.test(m.content) ||
+        hasContextToolCall(m)),
   );
 }
