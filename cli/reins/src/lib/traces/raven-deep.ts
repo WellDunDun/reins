@@ -108,7 +108,7 @@ function defaultDeepCachePath(): string {
   return join(homedir(), ".reins", "deep-cache.json");
 }
 
-function deepCacheKey(model: string, sessionId: string, state: ReadonlyArray<DeepStateMessage>): string {
+export function deepCacheKey(model: string, sessionId: string, state: ReadonlyArray<DeepStateMessage>): string {
   return createHash("sha256")
     .update(`${DEEP_CACHE_VERSION}\0${model}\0${sessionId}\0${JSON.stringify(state)}`)
     .digest("hex");
@@ -708,13 +708,11 @@ export function loadCachedDeepReport(
   const cache = loadDeepCache(cachePath);
   if (cache.size === 0 || episodes.length === 0) {return undefined;}
 
-  // Latest cached v3 finding per session matching the requested model (including dated snapshots like langchain/raven-1-20261208).
-  const matchesModel = (findingModel: string): boolean =>
-    findingModel === model || findingModel.startsWith(`${model}-`);
-  const latestV3BySession = new Map<string, DeepSessionFinding>();
+  // Match exact state keys under the requested model or any dated snapshot (e.g. langchain/raven-1-20261208).
+  const candidateModels = new Set<string>([model]);
   for (const finding of cache.values()) {
-    if (matchesModel(finding.model_used) && finding.rerun_checks_after_edit !== undefined) {
-      latestV3BySession.set(finding.session_id, finding);
+    if (finding.model_used === model || finding.model_used.startsWith(`${model}-`)) {
+      candidateModels.add(finding.model_used);
     }
   }
 
@@ -725,11 +723,18 @@ export function loadCachedDeepReport(
   let hasCost = false;
 
   for (const episode of episodes) {
-    if (seen.has(episode.session_id)) {continue;}
-    seen.add(episode.session_id);
+    const dedupKey = `${episode.harness}|${episode.session_id}`;
+    if (seen.has(dedupKey)) {continue;}
+    seen.add(dedupKey);
     const state = buildDeepState(episode);
-    const exactKey = deepCacheKey(model, episode.session_id, state);
-    const cached = cache.get(exactKey) ?? latestV3BySession.get(episode.session_id);
+    let cached: DeepSessionFinding | undefined;
+    for (const candidateModel of candidateModels) {
+      const hit = cache.get(deepCacheKey(candidateModel, episode.session_id, state));
+      if (hit && hit.harness === episode.harness) {
+        cached = hit;
+        break;
+      }
+    }
     if (!cached) {continue;}
     const finding: DeepSessionFinding = {
       ...cached,

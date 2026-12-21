@@ -3122,6 +3122,7 @@ describe("executable enforcement and intervention CLI", () => {
     expect(resolveDominantRepoCwd("/Users/dev/Documents/GitHub", ["/Users/dev/Documents/GitHub/open-prose/src/a.ts"]))
       .toBe("/Users/dev/Documents/GitHub/open-prose");
     expect(canonicalProjectName("/Users/dev/.t3/worktrees/GitHub/t3-18ad5918/tinker-research")).toBe("tinker-research");
+    expect(canonicalProjectName("/Users/dev/.t3/worktrees/Code/t3-abc123/src")).toBe("Code");
     expect(canonicalProjectName("/Users/dev/.t3/worktrees/reins/t3-abc123")).toBe("reins");
     expect(matchesTargetRepo(
       { project: "tinker-research", cwd: "/Users/dev/.t3/worktrees/GitHub/t3-18ad5918/tinker-research" },

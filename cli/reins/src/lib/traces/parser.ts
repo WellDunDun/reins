@@ -152,6 +152,36 @@ export function redactText(text: string, redactPaths = true): string {
   return out;
 }
 
+const CONTAINER_WORKTREE_NAMES_RE = /^(?:GitHub|Projects|Workspaces|Repos|Code)$/i;
+const COMMON_REPO_SUBDIRS_RE =
+  /^(?:src|lib|dist|build|out|test|tests|spec|docs|scripts|bin|pkg|cmd|app|web|cli|packages|apps|internal|config|public|assets)$/i;
+
+function resolveT3WorktreeInfo(normalizedPath: string): { repo: string; root: string } | null {
+  const m = normalizedPath.match(/^(.*?\/\.t3\/worktrees)\/([^/]+)(?:\/([^/]+))?(?:\/([^/]+))?(?:\/|$)/);
+  if (!m?.[2]) {return null;}
+  const [, wtBase, first, wtId, nested] = m;
+  if (!wtId) {
+    return { repo: first, root: `${wtBase}/${first}` };
+  }
+  const expandedBase = wtBase.startsWith("~/") && HOME_DIR ? `${HOME_DIR}${wtBase.slice(1)}` : wtBase;
+  const legacyRoot = `${wtBase}/${first}/${wtId}`;
+  const legacyExpanded = `${expandedBase}/${first}/${wtId}`;
+  if (existsSync(join(legacyExpanded, ".git"))) {
+    return { repo: first, root: legacyRoot };
+  }
+  if (nested) {
+    const nestedRoot = `${legacyRoot}/${nested}`;
+    const nestedExpanded = `${legacyExpanded}/${nested}`;
+    if (existsSync(join(nestedExpanded, ".git"))) {
+      return { repo: nested, root: nestedRoot };
+    }
+    if (CONTAINER_WORKTREE_NAMES_RE.test(first) && !COMMON_REPO_SUBDIRS_RE.test(nested)) {
+      return { repo: nested, root: nestedRoot };
+    }
+  }
+  return { repo: first, root: legacyRoot };
+}
+
 /**
  * Normalize worktree paths (T3 Code, Codex, Conductor, Claude Code, Cursor, Superset)
  * and encoded session folder slugs back to the canonical repo name.
@@ -160,9 +190,10 @@ export function canonicalProjectName(cwd: string): string {
   if (!cwd) {return "unknown";}
   const normalized = cwd.replaceAll('\\', "/").replace(/\/+$/, "");
 
+  const t3Worktree = resolveT3WorktreeInfo(normalized);
+  if (t3Worktree) {return t3Worktree.repo;}
+
   const patterns: Array<RegExp> = [
-    /\/\.t3\/worktrees\/(?:GitHub|Projects|Workspaces|Repos|Code)\/[^/]+\/([^/]+)(?:\/|$)/i,
-    /\/\.t3\/worktrees\/([^/]+)(?:\/|$)/,
     /\/\.codex\/worktrees\/[^/]+\/([^/]+)(?:\/|$)/,
     /\/\.cursor\/worktrees\/([^/]+)(?:\/|$)/,
     /\/\.superset\/projects\/([^/]+)(?:\/|$)/,
@@ -184,8 +215,6 @@ export function canonicalProjectName(cwd: string): string {
 }
 
 const WORKTREE_PATTERNS: Array<RegExp> = [
-  /\/\.t3\/worktrees\/(?:GitHub|Projects|Workspaces|Repos|Code)\/[^/]+\/([^/]+)(?:\/|$)/i,
-  /\/\.t3\/worktrees\/([^/]+)(?:\/|$)/,
   /\/\.codex\/worktrees\/[^/]+\/([^/]+)(?:\/|$)/,
   /\/\.cursor\/worktrees\/([^/]+)(?:\/|$)/,
   /\/\.superset\/projects\/([^/]+)(?:\/|$)/,
@@ -196,6 +225,8 @@ const WORKTREE_PATTERNS: Array<RegExp> = [
 
 function extractWorktreeRepoName(cwd: string): string | null {
   const normalized = cwd.replaceAll('\\', "/").replace(/\/+$/, "");
+  const t3Worktree = resolveT3WorktreeInfo(normalized);
+  if (t3Worktree) {return t3Worktree.repo;}
   for (const re of WORKTREE_PATTERNS) {
     const match = normalized.match(re);
     if (match?.[1]) {return match[1];}
@@ -1707,8 +1738,9 @@ function findEnclosingGitRoot(startDir: string): string {
   let current = resolve(startDir);
   if (!existsSync(current)) {return "";}
   for (let depth = 0; depth < 12; depth++) {
-    if (current === "/" || current === home) {break;}
+    if (current === "/") {break;}
     if (existsSync(join(current, ".git"))) {return current;}
+    if (current === home) {break;}
     const parent = dirname(current);
     if (parent === current) {break;}
     current = parent;
@@ -1727,10 +1759,10 @@ function inferWorkspaceRootFromPath(rawPath: string): string {
   const candidateDir = cleaned.endsWith("/") ? resolve(cleaned) : dirname(cleaned);
   const gitRoot = findEnclosingGitRoot(candidateDir);
   if (gitRoot) {return gitRoot;}
+  const t3Worktree = resolveT3WorktreeInfo(cleaned.replaceAll("\\", "/"));
+  if (t3Worktree) {return t3Worktree.root;}
   const repoRoots: Array<RegExp> = [
     /^(.+?\/Documents\/GitHub\/[^/]+)(?:\/|$)/,
-    /^(.+?\/\.t3\/worktrees\/(?:GitHub|Projects|Workspaces|Repos|Code)\/[^/]+\/[^/]+)(?:\/|$)/i,
-    /^(.+?\/\.t3\/worktrees\/[^/]+(?:\/[^/]+)?)(?:\/|$)/,
     /^(.+?\/\.codex\/worktrees\/[^/]+\/[^/]+)(?:\/|$)/,
     /^(.+?\/\.cursor\/worktrees\/[^/]+\/[^/]+)(?:\/|$)/,
     /^(.+?\/\.superset\/projects\/[^/]+)(?:\/|$)/,

@@ -29,6 +29,7 @@ export interface TracesOptions {
   perHarness?: boolean;
   suppressionsPath?: string;
   deepLimit?: number;
+  deepCachePath?: string;
   model?: string;
   apiKey?: string;
   fetchFn?: DeepFetchFn;
@@ -84,6 +85,8 @@ export async function collectTracesReportAsync(options: TracesOptions): Promise<
       model: options.model ?? DEFAULT_RAVEN_MODEL,
       apiKey: options.apiKey,
       fetchFn: options.fetchFn,
+      deepCachePath: options.deepCachePath,
+      persistCache: options.persistCache,
     });
   }
   return report;

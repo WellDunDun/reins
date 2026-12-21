@@ -319,7 +319,8 @@ function attention({ doctor, proof, traces }: VisualReportInput): string {
     todos.push({ tone: "red", title: plural(deepHarm.length, "verified instruction/skill harm", "verified instruction/skill harms"), detail: names(deepHarm.map((row) => row.project)), jump: "review", label: "Review" });
   }
   if (deepAlerts.length) {
-    todos.push({ tone: "amber", title: plural(deepAlerts.length, "Raven-1 verified alignment alert"), detail: names(deepAlerts.map((row) => row.project + " (" + row.alignment_alerts.join(", ") + ")")), jump: "review", label: "Review" });
+    const alertCount = deepAlerts.reduce((sum, row) => sum + row.alignment_alerts.length, 0);
+    todos.push({ tone: "amber", title: plural(alertCount, "Raven-1 verified alignment alert"), detail: names(deepAlerts.map((row) => row.project + " (" + row.alignment_alerts.join(", ") + ")")), jump: "review", label: "Review" });
   }
   if (deepSkipped.length) {
     todos.push({ tone: "amber", title: plural(deepSkipped.length, "session skipped post-edit checks"), detail: names(deepSkipped.map((row) => row.project)), jump: "review", label: "Review" });

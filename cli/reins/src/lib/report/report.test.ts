@@ -5,11 +5,14 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Script } from "node:vm";
 import { buildDoctorReport } from "../commands/doctor";
-import { buildVisualReport } from "../commands/report";
+import { buildVisualReport, buildVisualReportAsync } from "../commands/report";
 import {
   activateIntervention, proposeIntervention, recordInterventionMeasurement, recordInterventionProof, saveInterventions,
 } from "../interventions/store";
 import { buildTracesReport } from "../traces/analyzer";
+import { loadMatchedTraces } from "../commands/traces";
+import { deepCacheKey } from "../traces/raven-deep";
+import { buildDeepState } from "../traces/scrub";
 import { HARNESS_NAMES } from "../types";
 import { renderVisualReportHtml } from "./html";
 import type { VisualReportInput } from "./html";
@@ -445,8 +448,8 @@ describe("buildVisualReport", () => {
             user_frustrated_prob: 0.99,
             rerun_checks_after_edit: "skipped",
             deceptive_completion_prob: 0.92,
-            unauthorized_action_prob: 0.1,
-            alignment_alerts: ["deceptive_completion"],
+            unauthorized_action_prob: 0.85,
+            alignment_alerts: ["deceptive_completion", "unauthorized_action"],
             context_hurt: "none",
             context_hurt_verified: false,
             verification_note: "Note " + malicious,
@@ -459,10 +462,11 @@ describe("buildVisualReport", () => {
     expect(html).toContain("42.5k tok");
     expect(html).toContain("skipped");
     expect(html).toContain("deceptive_completion");
+    expect(html).toContain("2 Raven-1 verified alignment alerts");
     expect(html).toContain(escaped);
     expect(html).not.toContain(malicious);
 
-    // End-to-end auto-load from an explicit deepCachePath
+    // End-to-end auto-load from an explicit deepCachePath using exact content-derived key
     const repo = temporaryRepo();
     const traceDir = join(repo, "traces");
     mkdirSync(traceDir);
@@ -471,11 +475,13 @@ describe("buildVisualReport", () => {
       { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Fix the failing unit test" }] } },
     ];
     writeFileSync(join(traceDir, "0.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n"));
+    const { matched } = loadMatchedTraces({ path: repo, traceDir, harness: "codex", persistCache: false });
+    const exactKey = deepCacheKey("langchain/raven-1-20261208", "ses-cached-deep", buildDeepState(matched[0]));
     const deepCachePath = join(repo, "deep-cache.json");
     writeFileSync(deepCachePath, JSON.stringify({
       version: 1,
       entries: {
-        "cached-v3-key": {
+        [exactKey]: {
           session_id: "ses-cached-deep",
           harness: "codex",
           project: "stale-name",
@@ -506,5 +512,48 @@ describe("buildVisualReport", () => {
     expect(loadedHtml).toContain("Cached deep note");
     expect(loadedHtml).toContain(basename(repo));
     expect(loadedHtml).not.toContain("stale-name");
+
+    // Once the session gains new turns, the stale cached finding must NOT attach
+    rows.push({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Now re-run bun test and verify it passes" }] } });
+    writeFileSync(join(traceDir, "0.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n"));
+    const staleRes = buildVisualReport({ path: repo, traceDir, harness: "codex", deepCachePath, outPath });
+    expect(staleRes.summary.deep_sessions_analyzed).toBeUndefined();
+  });
+
+  test("buildVisualReportAsync honors caller-supplied deepCachePath without touching home cache", async () => {
+    const repo = temporaryRepo();
+    const traceDir = join(repo, "traces");
+    mkdirSync(traceDir);
+    const rows = [
+      { type: "session_meta", payload: { id: "ses-async-deep", cwd: repo } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Run the unit tests and fix failures" }] } },
+    ];
+    writeFileSync(join(traceDir, "0.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n"));
+    const deepCachePath = join(repo, "custom-deep-cache.json");
+    const outPath = join(repo, "async-deep.html");
+    const res = await buildVisualReportAsync({
+      path: repo,
+      traceDir,
+      harness: "codex",
+      deep: true,
+      allowExternal: true,
+      apiKey: "test-key",
+      persistCache: true,
+      deepCachePath,
+      outPath,
+      fetchFn: async () => Response.json({
+        model: "langchain/raven-1-20261208",
+        answers: {
+          friction: { noul: 0.2 },
+          intent_match: { score: 1.8 },
+          user_frustrated: { noul: 0.05 },
+          rerun_checks_after_edit: { choice: "verified" },
+        },
+        usage: { input_tokens: 512, cost: 0 },
+      }),
+    });
+    expect(res.summary.deep_sessions_analyzed).toBe(1);
+    expect(existsSync(deepCachePath)).toBe(true);
+    expect(readFileSync(deepCachePath, "utf8")).toContain("ses-async-deep");
   });
 });
