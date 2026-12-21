@@ -231,6 +231,137 @@ function sliceCodePoints(text: string, start?: number, end?: number): string {
   return points.slice(start, end).join("");
 }
 
+const FRAME_LABEL_RE = /^(?:USER|ASSISTANT|AGENT|TOOL|SYSTEM|CALL|RESULT)\b/i;
+const STRUCTURAL_PUNCT_RE = /^[\s()[\]{}:,="'`….]+/;
+
+function collectSpanMetadata(
+  state: ReadonlyArray<DeepStateMessage>,
+  sources: ReadonlyArray<{ readonly path?: ReadonlyArray<unknown> }>,
+): { toolNames: Set<string>; argKeys: Set<string> } {
+  const toolNames = new Set<string>();
+  const argKeys = new Set<string>();
+  for (const src of sources) {
+    const path = src?.path;
+    if (!Array.isArray(path) || typeof path[0] !== "number") {continue;}
+    const msg = state[path[0]];
+    if (!msg) {continue;}
+    if (msg.name) {toolNames.add(msg.name);}
+    if (path[1] === "tool_calls" && typeof path[2] === "number") {
+      const tc = msg.tool_calls?.[path[2]];
+      if (tc?.function.name) {toolNames.add(tc.function.name);}
+      if (path[3] === "function" && path[4] === "arguments" && tc?.function.arguments) {
+        try {
+          const parsed = asRecord(JSON.parse(tc.function.arguments));
+          if (parsed) {
+            for (const key of Object.keys(parsed)) {argKeys.add(key);}
+          }
+        } catch {
+          // non-JSON arguments string
+        }
+      }
+    }
+  }
+  return { toolNames, argKeys };
+}
+
+function isAllowedEvidenceGap(
+  gap: string,
+  toolNames: ReadonlySet<string>,
+  argKeys: ReadonlySet<string>,
+): boolean {
+  let rest = gap;
+  let expectToolName = false;
+  while (rest.length > 0) {
+    const punct = STRUCTURAL_PUNCT_RE.exec(rest);
+    if (punct) {
+      if (/[\n)]/.test(punct[0])) {expectToolName = false;}
+      rest = rest.slice(punct[0].length);
+      continue;
+    }
+
+    if (expectToolName) {
+      let matchedTool: string | undefined;
+      for (const name of toolNames) {
+        if (rest.startsWith(name) && (!matchedTool || name.length > matchedTool.length)) {
+          const next = rest[name.length];
+          if (next === undefined || /[\s():[\]{},=]/.test(next)) {
+            matchedTool = name;
+          }
+        }
+      }
+      if (matchedTool) {
+        expectToolName = false;
+        rest = rest.slice(matchedTool.length);
+        continue;
+      }
+    }
+
+    const label = FRAME_LABEL_RE.exec(rest);
+    if (label) {
+      const upper = label[0].toUpperCase();
+      expectToolName = upper === "CALL" || upper === "RESULT" || upper === "TOOL";
+      rest = rest.slice(label[0].length);
+      continue;
+    }
+
+    let matchedKey: string | undefined;
+    for (const key of argKeys) {
+      if (rest.startsWith(key) && (!matchedKey || key.length > matchedKey.length)) {
+        const after = rest.slice(key.length);
+        if (/^["']?\s*[=:]/.test(after)) {
+          matchedKey = key;
+        }
+      }
+    }
+    if (matchedKey) {
+      expectToolName = false;
+      rest = rest.slice(matchedKey.length);
+      continue;
+    }
+
+    return false;
+  }
+  return true;
+}
+
+function sliceVariants(piece: string): Array<string> {
+  if (!piece.includes("\\")) {return [piece];}
+  const unescaped = piece
+    .replaceAll(String.raw`\"`, '"')
+    .replaceAll(String.raw`\n`, "\n")
+    .replaceAll(String.raw`\\`, "\\");
+  return unescaped === piece ? [piece] : [piece, unescaped];
+}
+
+function matchesMultiSourceText(
+  rawText: string,
+  slices: ReadonlyArray<string>,
+  toolNames: ReadonlySet<string>,
+  argKeys: ReadonlySet<string>,
+): boolean {
+  let budget = 64;
+  const search = (sliceIdx: number, cursor: number): boolean => {
+    if (--budget < 0) {return false;}
+    if (sliceIdx === slices.length) {
+      return isAllowedEvidenceGap(rawText.slice(cursor), toolNames, argKeys);
+    }
+    const piece = slices[sliceIdx] ?? "";
+    for (const variant of sliceVariants(piece)) {
+      let from = cursor;
+      while (from <= rawText.length) {
+        const idx = rawText.indexOf(variant, from);
+        if (idx === -1) {break;}
+        if (isAllowedEvidenceGap(rawText.slice(cursor, idx), toolNames, argKeys)) {
+          if (search(sliceIdx + 1, idx + variant.length)) {return true;}
+        }
+        from = idx + 1;
+      }
+    }
+    return false;
+  };
+  return search(0, 0);
+}
+
 /**
  * Independently verify that every cited evidence span returned by Raven-1 maps
  * to exact JSONPath locations and Unicode code-point offsets in the local scrubbed state array.
@@ -285,23 +416,10 @@ export function verifyEvidenceSpans(
       exact = Boolean(single) && (rawText === single || stripped === single);
     } else {
       // Multi-source spans (e.g. CALL tool(arg) + RESULT tool: output): every resolved
-      // source slice must appear verbatim (or JSON-unescaped for tool arguments) in order.
-      let cursor = 0;
-      exact = slices.every((piece) => {
-        let idx = rawText.indexOf(piece, cursor);
-        let matchedLen = piece.length;
-        if (idx === -1 && piece.includes("\\")) {
-          const unescaped = piece
-            .replaceAll(String.raw`\"`, '"')
-            .replaceAll(String.raw`\n`, "\n")
-            .replaceAll(String.raw`\\`, "\\");
-          idx = rawText.indexOf(unescaped, cursor);
-          matchedLen = unescaped.length;
-        }
-        if (idx === -1) {return false;}
-        cursor = idx + matchedLen;
-        return true;
-      });
+      // source slice must appear in order AND any surrounding/intervening text may only
+      // contain structural framing labels, punctuation, and referenced tool/arg metadata.
+      const { toolNames, argKeys } = collectSpanMetadata(state, sources);
+      exact = matchesMultiSourceText(rawText, slices, toolNames, argKeys);
     }
 
     checked.push({

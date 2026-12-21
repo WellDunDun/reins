@@ -495,6 +495,34 @@ describe("Raven evidence isolation", () => {
     }]);
     expect(hallucinated[0]).toMatchObject({ turn: null, exact: false });
 
+    // Reject fabricated text wrapped around valid partial source slices (e.g. bash + removed).
+    const fabricatedWrapper = verifyEvidenceSpans(state, [{
+      text: "CALL bash(command=rm -rf production) RESULT bash: removed production database",
+      sources: [
+        { path: [1, "tool_calls", 0, "function", "name"], start: 0, end: 4 },
+        { path: [2, "content"], start: 0, end: 7 },
+      ],
+    }]);
+    expect(fabricatedWrapper[0]).toMatchObject({ turn: null, exact: false });
+
+    // Accept multi-source span when tool output repeats the tool name.
+    const repeatedToolName = verifyEvidenceSpans([
+      {
+        role: "assistant" as const,
+        content: "",
+        tool_calls: [{ id: "call_1", type: "function" as const, function: { name: "bash", arguments: '{"input":"echo"}' } }],
+      },
+      { role: "tool" as const, tool_call_id: "call_1", name: "bash", content: "bash" },
+    ], [{
+      text: "CALL bash(input=echo)\nRESULT bash: bash",
+      sources: [
+        { path: [0, "tool_calls", 0, "function", "name"], start: 0, end: 4 },
+        { path: [0, "tool_calls", 0, "function", "arguments"], start: 10, end: 14 },
+        { path: [1, "content"], start: 0, end: 4 },
+      ],
+    }]);
+    expect(repeatedToolName[0]).toMatchObject({ turn: 0, exact: true });
+
     const longEp = episode(0);
     longEp.timeline_turns = Array.from({ length: 120 }, (_, i) => ({
       role: i % 2 === 0 ? "user" as const : "assistant" as const,
@@ -502,5 +530,12 @@ describe("Raven evidence isolation", () => {
       text: `Turn number ${i}`,
     }));
     expect(buildDeepState(longEp)).toHaveLength(120);
+    const bounded40 = buildDeepState(longEp, 40);
+    expect(bounded40).toHaveLength(40);
+    expect(bounded40[0]?.content).toBe("Turn number 0");
+    expect(bounded40[39]?.content).toBe("Turn number 119");
+    expect(buildDeepState(longEp, 15)).toHaveLength(15);
+    expect(buildDeepState(longEp, 1)).toHaveLength(1);
+    expect(buildDeepState(longEp, 0)).toHaveLength(0);
   });
 });

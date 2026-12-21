@@ -275,10 +275,19 @@ export function buildDeepState(episode: TraceEpisode, maxTurns = 400): Array<Dee
 
   const sourceTurns = episode.timeline_turns ?? [];
   if (sourceTurns.length > 0) {
-    const selected =
-      sourceTurns.length <= maxTurns
-        ? sourceTurns
-        : [...sourceTurns.slice(0, 40), ...sourceTurns.slice(-(maxTurns - 40))];
+    const limit = Math.max(0, Math.floor(maxTurns));
+    if (limit === 0) {return messages;}
+    let selected: ReadonlyArray<TraceTurnSummary>;
+    if (sourceTurns.length <= limit) {
+      selected = sourceTurns;
+    } else {
+      const headCount = Math.min(40, Math.floor(limit / 4) || 1);
+      const tailCount = limit - headCount;
+      selected =
+        tailCount > 0
+          ? [...sourceTurns.slice(0, headCount), ...sourceTurns.slice(-tailCount)]
+          : sourceTurns.slice(0, limit);
+    }
     for (const turn of selected) {
       messages.push(...formatTurn(turn, pathMap, nextCallId));
     }
