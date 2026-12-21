@@ -147,6 +147,9 @@ const TraceTurnSummarySchema = Schema.Struct({
   role: Schema.Literals(["user", "assistant"]),
   kind: Schema.Literals(["message", "tool_ok", "tool_fail", "skill", "instruction"]),
   text: Schema.String,
+  tool_name: Schema.optionalKey(Schema.String),
+  tool_input: Schema.optionalKey(Schema.String),
+  tool_output: Schema.optionalKey(Schema.String),
 });
 
 const CompletionClaimSchema = Schema.Struct({

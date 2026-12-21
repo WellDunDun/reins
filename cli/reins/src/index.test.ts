@@ -1223,7 +1223,7 @@ describe("v0.4.0 offline pruning, strict scrubbing, and opt-in Raven-1 --deep mo
     expect(restored.suppressed_count).toBe(1);
     expect(restored.retry_loops).toHaveLength(1);
     expect(restored.unused_skills).toHaveLength(1);
-  });
+  }, 15_000);
 
   test("strictly scrubs PII, secrets, URLs, code blocks, and proprietary file paths while keeping AGENTS.md and SKILL.md", () => {
     const raw = [

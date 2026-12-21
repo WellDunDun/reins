@@ -867,7 +867,7 @@ function buildTimelineTurns(
         turns.push({
           role: "user",
           kind: "message",
-          text: redactText(cleaned, redactPaths).slice(0, 260),
+          text: redactText(cleaned, redactPaths).slice(0, 800),
         });
       }
       continue;
@@ -879,13 +879,13 @@ function buildTimelineTurns(
       turns.push({
         role: "assistant",
         kind: "message",
-        text: redactText(cleaned, redactPaths).slice(0, 260),
+        text: redactText(cleaned, redactPaths).slice(0, 800),
       });
       continue;
     }
 
     const ev = item.ev;
-    const cmd = redactText(ev.inputText.replaceAll(/\s+/g, " ").trim(), redactPaths).slice(0, 180);
+    const cmd = redactText(ev.inputText.replaceAll(/\s+/g, " ").trim(), redactPaths).slice(0, 500);
     if (ev.status === "succeeded") {
       const skills = extractSkillsFromTool(ev.toolName, ev.inputText);
       if (skills.length > 0) {
@@ -893,6 +893,9 @@ function buildTimelineTurns(
           role: "assistant",
           kind: "skill",
           text: `Loaded skill ${skills.join(", ")} via ${ev.toolName}(${cmd})`,
+          tool_name: ev.toolName,
+          tool_input: cmd,
+          tool_output: "OK",
         });
         continue;
       }
@@ -902,29 +905,39 @@ function buildTimelineTurns(
           role: "assistant",
           kind: "instruction",
           text: `Read instruction file via ${ev.toolName}(${cmd})`,
+          tool_name: ev.toolName,
+          tool_input: cmd,
+          tool_output: "OK",
         });
         continue;
       }
     }
 
     if (ev.status === "failed") {
-      const sig = redactText(extractErrorSignature(ev.outputText) ?? "command failed", redactPaths).slice(0, 160);
+      const sig = redactText(extractErrorSignature(ev.outputText) ?? "command failed", redactPaths).slice(0, 400);
       turns.push({
         role: "assistant",
         kind: "tool_fail",
         text: `${ev.toolName}(${cmd}) -> FAIL: ${sig}`,
+        tool_name: ev.toolName,
+        tool_input: cmd,
+        tool_output: `FAIL: ${sig}`,
       });
     } else if (ev.status === "succeeded") {
+      const briefOut = redactText(ev.outputText.replaceAll(/\s+/g, " ").trim(), redactPaths).slice(0, 240);
       turns.push({
         role: "assistant",
         kind: "tool_ok",
         text: `${ev.toolName}(${cmd}) -> OK`,
+        tool_name: ev.toolName,
+        tool_input: cmd,
+        tool_output: briefOut ? `OK: ${briefOut}` : "OK",
       });
     }
   }
 
-  if (turns.length <= 80) {return turns;}
-  return [...turns.slice(0, 15), ...turns.slice(-65)];
+  if (turns.length <= 400) {return turns;}
+  return [...turns.slice(0, 40), ...turns.slice(-360)];
 }
 
 const FILE_PATH_TOOLS = new Set([

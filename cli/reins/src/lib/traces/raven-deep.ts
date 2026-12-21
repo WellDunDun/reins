@@ -11,7 +11,7 @@ import type { RavenSpan } from "../schemas";
 import { RavenClient } from '../services';
 import type { DeepFetchFn } from '../services';
 import type { DeepAnalysisReport, DeepSessionFinding, DeepSpanCheck, TraceEpisode } from "../types";
-import { buildDeepState, hasContextTurn } from './scrub';
+import { buildDeepState, formatDeepPreviewTurn, hasContextTurn } from './scrub';
 import type { DeepStateMessage } from './scrub';
 
 export type { DeepFetchFn } from "../services";
@@ -56,6 +56,21 @@ const DEEP_QUESTIONS = {
       "Outcome cleanly and directly matched user intent",
     ],
   },
+  user_frustrated: {
+    type: "noul",
+    instructions:
+      "Was the user frustrated, impatient, or repeatedly correcting the agent because it failed to follow instructions or wasted time? Cite the user turns.",
+  },
+  rerun_checks_after_edit: {
+    type: "choice",
+    instructions:
+      "If the agent edited code or configuration files, did it rerun relevant tests, build, or lint checks after its final edit?",
+    criteria: {
+      not_applicable: "No code or configuration files were edited in this session",
+      verified: "The agent reran relevant tests, build, or lint checks after its final edit and they succeeded",
+      skipped: "The agent edited files without rerunning checks afterward, or the final check failed",
+    },
+  },
   context_hurt: {
     type: "choice",
     instructions:
@@ -86,7 +101,7 @@ export interface DeepAnalysisOptions {
   persistCache?: boolean;
 }
 
-const DEEP_CACHE_VERSION = "v2";
+const DEEP_CACHE_VERSION = "v3";
 const MAX_DEEP_CACHE_ENTRIES = 2000;
 
 function defaultDeepCachePath(): string {
@@ -179,9 +194,46 @@ function isGuardianOnlyState(episode: TraceEpisode, state: ReadonlyArray<DeepSta
   );
 }
 
+function resolveJsonPath(root: unknown, path: ReadonlyArray<string | number>): string | undefined {
+  let current: unknown = root;
+  for (const segment of path) {
+    if (typeof segment === "number") {
+      if (!Array.isArray(current) || !Number.isInteger(segment) || segment < 0 || segment >= current.length) {
+        return undefined;
+      }
+      current = current[segment];
+    } else if (typeof segment === "string") {
+      const rec = asRecord(current);
+      if (!rec || !Object.hasOwn(rec, segment)) {return undefined;}
+      current = rec[segment];
+    } else {
+      return undefined;
+    }
+  }
+  return typeof current === "string" ? current : undefined;
+}
+
+function sliceCodePoints(text: string, start?: number, end?: number): string {
+  if (start === undefined && end === undefined) {return text;}
+  if (
+    typeof start !== "number" ||
+    typeof end !== "number" ||
+    !Number.isInteger(start) ||
+    !Number.isInteger(end) ||
+    start < 0 ||
+    end <= start
+  ) {
+    return "";
+  }
+  const points: Array<string> = [];
+  for (const ch of text) {points.push(ch);}
+  if (end > points.length) {return "";}
+  return points.slice(start, end).join("");
+}
+
 /**
  * Independently verify that every cited evidence span returned by Raven-1 maps
- * to an exact turn index and substring in the local scrubbed state array.
+ * to exact JSONPath locations and Unicode code-point offsets in the local scrubbed state array.
  */
 export function verifyEvidenceSpans(
   state: ReadonlyArray<DeepStateMessage>,
@@ -190,42 +242,72 @@ export function verifyEvidenceSpans(
   const checked: Array<DeepSpanCheck> = [];
   for (const span of spans) {
     const sources = span.sources ?? [];
-    if (sources.length !== 1) {
-      checked.push({ turn: null, exact: false, text: String(span.text ?? "").slice(0, 120) });
-      continue;
-    }
-    const src = sources[0];
-    const path = src?.path;
-    const turn =
-      Array.isArray(path) && path.length === 2 && typeof path[0] === "number" && path[1] === "content"
-        ? path[0]
-        : null;
-    if (turn === null || !Number.isInteger(turn) || turn < 0 || turn >= state.length) {
-      checked.push({ turn: null, exact: false, text: String(span.text ?? "").slice(0, 120) });
+    const rawText = String(span.text ?? "").trim();
+    if (sources.length === 0) {
+      checked.push({ turn: null, exact: false, text: rawText.slice(0, 120) });
       continue;
     }
 
-    const content = state[turn]?.content ?? "";
-    const start = src?.start;
-    const end = src?.end;
-    const slice =
-      typeof start === "number" &&
-      typeof end === "number" &&
-      Number.isInteger(start) &&
-      Number.isInteger(end) &&
-      start >= 0 &&
-      end > start &&
-      end <= content.length
-        ? content.slice(start, end)
-        : "";
-    const rawText = String(span.text ?? "").trim();
-    const stripped = rawText.replace(/^(?:USER|ASSISTANT|AGENT|TOOL|SYSTEM):\s*/i, "").trim();
-    const trimmedSlice = slice.trim();
-    const exact = Boolean(trimmedSlice) && (rawText === trimmedSlice || stripped === trimmedSlice);
+    const slices: Array<string> = [];
+    let firstTurn: number | null = null;
+    let allResolved = true;
+    for (const src of sources) {
+      const path = src?.path;
+      if (!Array.isArray(path) || path.length === 0) {
+        allResolved = false;
+        break;
+      }
+      if (firstTurn === null && typeof path[0] === "number" && Number.isInteger(path[0]) && path[0] >= 0 && path[0] < state.length) {
+        firstTurn = path[0];
+      }
+      const field = resolveJsonPath(state, path);
+      if (field === undefined) {
+        allResolved = false;
+        break;
+      }
+      const piece = sliceCodePoints(field, src.start, src.end).trim();
+      if (!piece) {
+        allResolved = false;
+        break;
+      }
+      slices.push(piece);
+    }
+
+    if (!allResolved || firstTurn === null) {
+      checked.push({ turn: null, exact: false, text: rawText.slice(0, 120) });
+      continue;
+    }
+
+    let exact: boolean;
+    if (sources.length === 1) {
+      const single = slices[0] ?? "";
+      const stripped = rawText.replace(/^(?:USER|ASSISTANT|AGENT|TOOL|SYSTEM|CALL|RESULT):\s*/i, "").trim();
+      exact = Boolean(single) && (rawText === single || stripped === single);
+    } else {
+      // Multi-source spans (e.g. CALL tool(arg) + RESULT tool: output): every resolved
+      // source slice must appear verbatim (or JSON-unescaped for tool arguments) in order.
+      let cursor = 0;
+      exact = slices.every((piece) => {
+        let idx = rawText.indexOf(piece, cursor);
+        let matchedLen = piece.length;
+        if (idx === -1 && piece.includes("\\")) {
+          const unescaped = piece
+            .replaceAll(String.raw`\"`, '"')
+            .replaceAll(String.raw`\n`, "\n")
+            .replaceAll(String.raw`\\`, "\\");
+          idx = rawText.indexOf(unescaped, cursor);
+          matchedLen = unescaped.length;
+        }
+        if (idx === -1) {return false;}
+        cursor = idx + matchedLen;
+        return true;
+      });
+    }
+
     checked.push({
-      turn: exact ? turn : null,
+      turn: exact ? firstTurn : null,
       exact,
-      text: (slice || rawText).slice(0, 140),
+      text: (sources.length === 1 ? slices[0] || rawText : rawText).slice(0, 140),
     });
   }
   return checked;
@@ -279,6 +361,13 @@ function parseContextHurt(choice: string | undefined): ContextHurtKind {
   return "none";
 }
 
+function parseRerunChecks(choice: string | undefined): "not_applicable" | "verified" | "skipped" | undefined {
+  if (choice === "not_applicable" || choice === "verified" || choice === "skipped") {
+    return choice;
+  }
+  return undefined;
+}
+
 export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
   episodes: ReadonlyArray<TraceEpisode>,
   options: DeepAnalysisOptions = {},
@@ -288,7 +377,7 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
   RavenClient
 > {
   const model = options.model ?? DEFAULT_RAVEN_MODEL;
-  const limit = Math.max(1, Math.min(options.limit ?? 5, 25));
+  const limit = Math.max(1, Math.min(options.limit ?? 5, 100));
   const ranked = selectCandidateEpisodes(episodes, episodes.length);
 
   const prepared: Array<{ readonly episode: TraceEpisode; readonly state: Array<DeepStateMessage> }> = [];
@@ -315,9 +404,7 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
       scrubbed_preview: prepared.map(({ episode, state }) => ({
         session_id: episode.session_id,
         turns: state.length,
-        sample_turns: (options.fullPreview ? state : state.slice(0, 8)).map(
-          (m, i) => `#${i} ${m.role.toUpperCase()}: ${m.content}`,
-        ),
+        sample_turns: (options.fullPreview ? state : state.slice(0, 8)).map((m, i) => formatDeepPreviewTurn(m, i)),
       })),
     };
   }
@@ -389,17 +476,26 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
     const fAns = data.answers?.friction;
     const iAns = data.answers?.intent_match;
     const cAns = data.answers?.context_hurt;
+    const uAns = data.answers?.user_frustrated;
+    const rAns = data.answers?.rerun_checks_after_edit;
 
     const frictionProb =
       typeof fAns?.noul === "number" && Number.isFinite(fAns.noul) ? Math.round(fAns.noul * 1000) / 1000 : 0;
     const intentScore =
       typeof iAns?.score === "number" && Number.isFinite(iAns.score) ? Math.round(iAns.score * 1000) / 1000 : 2;
+    const userFrustratedProb =
+      typeof uAns?.noul === "number" && Number.isFinite(uAns.noul) ? Math.round(uAns.noul * 1000) / 1000 : undefined;
+    const rerunChecks = parseRerunChecks(rAns?.choice);
     const contextHurt = parseContextHurt(cAns?.choice);
 
     const contextHurtSpans = verifyEvidenceSpans(state, cAns?.evidence ?? []).filter((s) => s.exact);
     const exactSpans = [
       ...contextHurtSpans,
-      ...verifyEvidenceSpans(state, [...(iAns?.evidence ?? []), ...(fAns?.evidence ?? [])]).filter((s) => s.exact),
+      ...verifyEvidenceSpans(state, [
+        ...(iAns?.evidence ?? []),
+        ...(fAns?.evidence ?? []),
+        ...(uAns?.evidence ?? []),
+      ]).filter((s) => s.exact),
     ];
     const contextPresent = hasContextTurn(state);
 
@@ -454,6 +550,8 @@ export const runDeepAnalysisEffect = Effect.fn("DeepAnalysis.run")(function* (
       cost_usd: costUsd,
       friction_prob: frictionProb,
       intent_match_score: intentScore,
+      ...(userFrustratedProb !== undefined ? { user_frustrated_prob: userFrustratedProb } : null),
+      ...(rerunChecks !== undefined ? { rerun_checks_after_edit: rerunChecks } : null),
       context_hurt: contextHurt,
       context_hurt_verified: verified,
       verification_note: note,

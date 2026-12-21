@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInterventions } from "../commands/interventions";
-import { runDeepAnalysis } from "../traces/raven-deep";
+import { runDeepAnalysis, verifyEvidenceSpans } from "../traces/raven-deep";
+import { buildDeepState } from "../traces/scrub";
 import { HARNESS_NAMES } from "../types";
 import type { HarnessName, TraceEpisode } from "../types";
 import {
@@ -329,7 +330,14 @@ describe("Raven evidence isolation", () => {
     ep.goal = "";
     ep.timeline_turns = [
       { kind: "message", role: "user", text: "Check SEO rankings" },
-      { kind: "tool_fail", role: "assistant", text: "exec(cat skills/seo-audit/SKILL.md -> failed)" },
+      {
+        kind: "tool_fail",
+        role: "assistant",
+        text: "exec(cat skills/seo-audit/SKILL.md) -> FAIL: failed",
+        tool_name: "exec",
+        tool_input: "cat skills/seo-audit/SKILL.md",
+        tool_output: "FAIL: failed",
+      },
     ];
     const dir = mkdtempSync(join(tmpdir(), "reins-deep-cache-"));
     const deepCachePath = join(dir, "deep-cache.json");
@@ -337,16 +345,25 @@ describe("Raven evidence isolation", () => {
     try {
       const fetchFn = () => {
         calls++;
-        const turnText = "[TOOL FAIL] exec(cat skills/seo-audit/SKILL.md -> failed)";
+        const toolArgs = JSON.stringify({ input: "cat skills/seo-audit/SKILL.md" });
         return Promise.resolve(Response.json({
           usage: { input_tokens: 420, cost: 0 },
           answers: {
             context_hurt: {
               choice: "instruction_failed",
-              evidence: [{ text: turnText, sources: [{ path: [1, "content"], start: 0, end: turnText.length }] }],
+              evidence: [{
+                text: "CALL exec(input=cat skills/seo-audit/SKILL.md)\nRESULT exec: FAIL: failed",
+                sources: [
+                  { path: [1, "tool_calls", 0, "function", "name"], start: 0, end: 4 },
+                  { path: [1, "tool_calls", 0, "function", "arguments"], start: 10, end: toolArgs.length - 2 },
+                  { path: [2, "content"], start: 0, end: 12 },
+                ],
+              }],
             },
             friction: { noul: 0.9 },
             intent_match: { score: 1.0 },
+            user_frustrated: { noul: 0.82 },
+            rerun_checks_after_edit: { choice: "skipped" },
           },
         }));
       };
@@ -354,6 +371,8 @@ describe("Raven evidence isolation", () => {
       expect(calls).toBe(1);
       expect(first.detours_detected).toBe(1);
       expect(first.findings[0].context_hurt_verified).toBe(true);
+      expect(first.findings[0].user_frustrated_prob).toBe(0.82);
+      expect(first.findings[0].rerun_checks_after_edit).toBe("skipped");
       expect(first.cache_hits).toBe(0);
       expect(first.fresh_calls).toBe(1);
       expect(statSync(deepCachePath).mode & 0o777).toBe(0o600);
@@ -382,24 +401,34 @@ describe("Raven evidence isolation", () => {
         session_id: "delete-agents-1",
         timeline_turns: [
           { kind: "message" as const, role: "user" as const, text: "Clean workspace" },
-          { kind: "tool_fail" as const, role: "assistant" as const, text: "exec(rm AGENTS.md -> failed)" },
+          {
+            kind: "tool_fail" as const,
+            role: "assistant" as const,
+            text: "exec(rm AGENTS.md) -> FAIL: failed",
+            tool_name: "exec",
+            tool_input: "rm AGENTS.md",
+            tool_output: "FAIL: failed",
+          },
         ],
       };
       const deleteReport = await runDeepAnalysis([deleteEp], {
         apiKey: "test",
         allowExternal: true,
         persistCache: false,
-        fetchFn: () => {
-          const turnText = "[TOOL FAIL] exec(rm AGENTS.md -> failed)";
-          return Promise.resolve(Response.json({
-            answers: {
-              context_hurt: {
-                choice: "instruction_failed",
-                evidence: [{ text: turnText, sources: [{ path: [1, "content"], start: 0, end: turnText.length }] }],
-              },
+        fetchFn: () => Promise.resolve(Response.json({
+          answers: {
+            context_hurt: {
+              choice: "instruction_failed",
+              evidence: [{
+                text: "CALL exec(input=rm AGENTS.md)\nRESULT exec: FAIL: failed",
+                sources: [
+                  { path: [1, "tool_calls", 0, "function", "name"], start: 0, end: 4 },
+                  { path: [2, "content"], start: 0, end: 12 },
+                ],
+              }],
             },
-          }));
-        },
+          },
+        })),
       });
       expect(deleteReport.detours_detected).toBe(0);
       expect(deleteReport.findings[0].context_hurt_verified).toBe(false);
@@ -426,5 +455,52 @@ describe("Raven evidence isolation", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("verifyEvidenceSpans slices Unicode code points accurately and verifies multi-source tool spans", () => {
+    const state = [
+      { role: "user" as const, content: "Deploy safely" },
+      {
+        role: "assistant" as const,
+        content: "",
+        tool_calls: [{ id: "call_1", type: "function" as const, function: { name: "bash", arguments: '{"command":"rm -rf ./data"}' } }],
+      },
+      { role: "tool" as const, tool_call_id: "call_1", name: "bash", content: "removed ./data" },
+      { role: "assistant" as const, content: "🎉 All checks passed cleanly!" },
+    ];
+    // "🎉 All checks passed cleanly!" has 28 Unicode code points (29 UTF-16 code units).
+    const emojiVerified = verifyEvidenceSpans(state, [{
+      text: "AGENT: 🎉 All checks passed cleanly!",
+      sources: [{ path: [3, "content"], start: 0, end: 28 }],
+    }]);
+    expect(emojiVerified).toEqual([{ turn: 3, exact: true, text: "🎉 All checks passed cleanly!" }]);
+
+    const multiVerified = verifyEvidenceSpans(state, [{
+      text: "CALL bash(command=rm -rf ./data)\nRESULT bash: removed ./data",
+      sources: [
+        { path: [1, "tool_calls", 0, "function", "name"], start: 0, end: 4 },
+        { path: [1, "tool_calls", 0, "function", "arguments"], start: 12, end: 25 },
+        { path: [2, "content"], start: 0, end: 14 },
+      ],
+    }]);
+    expect(multiVerified[0]).toMatchObject({ turn: 1, exact: true });
+
+    const hallucinated = verifyEvidenceSpans(state, [{
+      text: "CALL bash(command=bun test)\nRESULT bash: all passed",
+      sources: [
+        { path: [1, "tool_calls", 0, "function", "name"], start: 0, end: 4 },
+        { path: [1, "tool_calls", 0, "function", "arguments"], start: 12, end: 25 },
+        { path: [2, "content"], start: 0, end: 14 },
+      ],
+    }]);
+    expect(hallucinated[0]).toMatchObject({ turn: null, exact: false });
+
+    const longEp = episode(0);
+    longEp.timeline_turns = Array.from({ length: 120 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" as const : "assistant" as const,
+      kind: "message" as const,
+      text: `Turn number ${i}`,
+    }));
+    expect(buildDeepState(longEp)).toHaveLength(120);
   });
 });
