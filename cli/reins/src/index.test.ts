@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { rejects } from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   readdirSync,
@@ -3139,6 +3140,117 @@ describe("executable enforcement and intervention CLI", () => {
     }));
     const instrPruning = analyzeOfflinePruning(instrOnlyEpisodes, discoverInstalledRepoSkills(repoDir));
     expect(instrPruning.unused_skills.find((u) => u.skill === "stripe-billing")?.reason).toBe("no_relevant_tasks");
+
+    // 6. v0.7.4 skill-hygiene precision: install-date filtering, empty-intent model_retired guard,
+    //    one-time setup skills, and slug-anchor / intent-denominator background filtering.
+    const precisionRepo = makeTempDir("v074-skill-precision-");
+    mkdirSync(join(precisionRepo, ".agents", "skills", "convex-setup-auth"), { recursive: true });
+    writeFileSync(
+      join(precisionRepo, ".agents", "skills", "convex-setup-auth", "SKILL.md"),
+      "---\nname: convex-setup-auth\ndescription: Setup Convex authentication providers and login flows.\n---\n",
+      "utf8",
+    );
+    mkdirSync(join(precisionRepo, ".agents", "skills", "flutter-fix-layout-issues"), { recursive: true });
+    writeFileSync(
+      join(precisionRepo, ".agents", "skills", "flutter-fix-layout-issues", "SKILL.md"),
+      "---\nname: flutter-fix-layout-issues\ndescription: Diagnose Flutter widget overflow and Dart layout issues.\n---\n",
+      "utf8",
+    );
+    mkdirSync(join(precisionRepo, ".agents", "skills", "revyl-cli-auth-bypass"), { recursive: true });
+    writeFileSync(
+      join(precisionRepo, ".agents", "skills", "revyl-cli-auth-bypass", "SKILL.md"),
+      "---\nname: revyl-cli-auth-bypass\ndescription: Configure Revyl CLI auth bypass for iOS and Android Flutter builds.\n---\n",
+      "utf8",
+    );
+    mkdirSync(join(precisionRepo, ".agents", "skills", "convex-functions"), { recursive: true });
+    writeFileSync(
+      join(precisionRepo, ".agents", "skills", "convex-functions", "SKILL.md"),
+      "---\nname: convex-functions\ndescription: Write Convex queries, mutations, and server functions.\n---\n",
+      "utf8",
+    );
+    const installedPrecision = discoverInstalledRepoSkills(precisionRepo);
+    const june1 = Date.parse("2026-06-01T00:00:00.000Z");
+    const july1 = Date.parse("2026-07-01T00:00:00.000Z");
+    const precisionEps = [
+      // 6 intent-bearing Flutter/Convex sessions in May/June + 6 empty-intent subagent sessions
+      ...Array.from({ length: 6 }, (_, i) => ({
+        ...makeEp(`pf-${i}`, "v074-demo", ["other-skill"], false),
+        timestamp: `2026-05-1${i}T12:00:00.000Z`,
+        model: "gpt-5.6",
+        skills_invoked: i < 2 ? ["convex-functions"] : ["other-skill"],
+        goal: `Fix Flutter Dart iOS Android Convex auth screen that was broken in build ${i}`,
+      })),
+      ...Array.from({ length: 6 }, (_, i) => ({
+        ...makeEp(`pe-${i}`, "v074-demo", ["other-skill"], false),
+        timestamp: `2026-06-1${i}T12:00:00.000Z`,
+        model: "gpt-6.3",
+        goal: "# AGENTS.md instructions for /work/demo",
+      })),
+    ];
+    // Tag revyl-cli-auth-bypass as newly installed after all sessions -> omitted from unused_skills
+    const withDates = installedPrecision.map((s) =>
+      s.name === "revyl-cli-auth-bypass" ? { ...s, addedAtMs: july1 } : s.name === "flutter-fix-layout-issues" ? { ...s, addedAtMs: june1 } : s,
+    );
+    const precisionOut = analyzeOfflinePruning(precisionEps, withDates);
+    expect(precisionOut.unused_skills.find((u) => u.skill === "revyl-cli-auth-bypass")).toBeUndefined();
+    expect(precisionOut.unused_skills.find((u) => u.skill === "flutter-fix-layout-issues")).toMatchObject({
+      reason: "no_relevant_tasks",
+      sessions_checked: 6,
+    });
+    expect(precisionOut.unused_skills.find((u) => u.skill === "convex-setup-auth")).toMatchObject({
+      reason: "no_relevant_tasks",
+      recommended_action: "keep_domain_specific",
+    });
+    // Empty-intent newer-model cohort must NOT claim model_retired -> archive_or_prune
+    expect(precisionOut.unused_skills.find((u) => u.skill === "convex-functions")).toMatchObject({
+      reason: "low_sample",
+      recommended_action: "review",
+    });
+    // Without install-date filter, flutter-fix-layout-issues and revyl-cli-auth-bypass still must NOT false-trigger
+    const noDateOut = analyzeOfflinePruning(precisionEps, installedPrecision);
+    expect(noDateOut.unused_skills.find((u) => u.skill === "flutter-fix-layout-issues")?.reason).toBe("no_relevant_tasks");
+    expect(noDateOut.unused_skills.find((u) => u.skill === "revyl-cli-auth-bypass")?.reason).toBe("no_relevant_tasks");
+
+    // Retired one-time setup skill with readable newer intent & low adverse must stay keep_domain_specific
+    const retiredOneTimeEps = [
+      ...Array.from({ length: 2 }, (_, i) => ({
+        ...makeEp(`ro-old-${i}`, "v074-demo", ["convex-setup-auth"], false),
+        model: "gpt-5.6",
+        goal: `Set up Convex auth login provider ${i}`,
+      })),
+      ...Array.from({ length: 5 }, (_, i) => ({
+        ...makeEp(`ro-new-${i}`, "v074-demo", ["other-skill"], false),
+        model: "gpt-6.3",
+        goal: i === 0 ? "Check Convex auth login provider redirect" : `Refactor dashboard panel ${i}`,
+      })),
+    ];
+    const retiredOneTimeOut = analyzeOfflinePruning(retiredOneTimeEps, installedPrecision);
+    expect(retiredOneTimeOut.unused_skills.find((u) => u.skill === "convex-setup-auth")).toMatchObject({
+      reason: "no_relevant_tasks",
+      recommended_action: "keep_domain_specific",
+    });
+
+    // Shallow git clones must ignore synthetic addition dates at the shallow boundary
+    const fullGit = makeTempDir("v074-full-git-");
+    const shallowGit = makeTempDir("v074-shallow-git-");
+    mkdirSync(join(fullGit, ".agents", "skills", "stripe-billing"), { recursive: true });
+    writeFileSync(
+      join(fullGit, ".agents", "skills", "stripe-billing", "SKILL.md"),
+      "---\nname: stripe-billing\ndescription: Stripe webhooks\n---\n",
+      "utf8",
+    );
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@example.com" };
+    spawnSync("git", ["-C", fullGit, "init"], { env: gitEnv });
+    spawnSync("git", ["-C", fullGit, "add", "."], { env: gitEnv });
+    spawnSync("git", ["-C", fullGit, "commit", "-m", "initial"], { env: { ...gitEnv, GIT_AUTHOR_DATE: "2026-01-15T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-15T00:00:00Z" } });
+    writeFileSync(join(fullGit, "README.md"), "updated\n", "utf8");
+    spawnSync("git", ["-C", fullGit, "add", "README.md"], { env: gitEnv });
+    spawnSync("git", ["-C", fullGit, "commit", "-m", "later"], { env: { ...gitEnv, GIT_AUTHOR_DATE: "2026-12-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-12-01T00:00:00Z" } });
+    spawnSync("git", ["clone", "--depth=1", `file://${fullGit}`, shallowGit], { env: gitEnv });
+    const fullSkills = discoverInstalledRepoSkills(fullGit);
+    const shallowSkills = discoverInstalledRepoSkills(shallowGit);
+    expect(fullSkills[0]?.addedAtMs).toBe(Date.parse("2026-01-15T00:00:00Z"));
+    expect(shallowSkills[0]?.addedAtMs).toBeUndefined();
   });
 
   test("v0.6.0: reins fix CLI, replay export-harbor, and replay ab dry-run end-to-end", () => {

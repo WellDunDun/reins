@@ -284,7 +284,7 @@ describe("offline harness dashboard", () => {
   test("reports the KPIs, harness counts, model rates, proof outcomes and ranked findings", () => {
     const html = renderVisualReportHtml(populated());
     for (const text of [
-      "v0.7.3", generatedAt, "Doctor Health", "1/3", "Rules Proven", "1/2", "Sessions Mined", "6 active harnesses",
+      "v0.7.4", generatedAt, "Doctor Health", "1/3", "Rules Proven", "1/2", "Sessions Mined", "6 active harnesses",
       "Friction Signals</h2><strong>6", "Skill Hygiene</h2><strong>7", "Sessions by Harness", "Model Shift",
       "gpt-5.4", "20 sessions", "telemetry_sparse", "width:45%", "width:15%", "width:5%",
       "Use a hook", "no-var", "oxlint.config.ts", "PROVEN", "UNPROVEN", "<td>1</td><td>0</td>",
