@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { rejects } from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   readdirSync,
@@ -3209,6 +3210,47 @@ describe("executable enforcement and intervention CLI", () => {
     const noDateOut = analyzeOfflinePruning(precisionEps, installedPrecision);
     expect(noDateOut.unused_skills.find((u) => u.skill === "flutter-fix-layout-issues")?.reason).toBe("no_relevant_tasks");
     expect(noDateOut.unused_skills.find((u) => u.skill === "revyl-cli-auth-bypass")?.reason).toBe("no_relevant_tasks");
+
+    // Retired one-time setup skill with readable newer intent & low adverse must stay keep_domain_specific
+    const retiredOneTimeEps = [
+      ...Array.from({ length: 2 }, (_, i) => ({
+        ...makeEp(`ro-old-${i}`, "v074-demo", ["convex-setup-auth"], false),
+        model: "gpt-5.6",
+        goal: `Set up Convex auth login provider ${i}`,
+      })),
+      ...Array.from({ length: 5 }, (_, i) => ({
+        ...makeEp(`ro-new-${i}`, "v074-demo", ["other-skill"], false),
+        model: "gpt-6.3",
+        goal: i === 0 ? "Check Convex auth login provider redirect" : `Refactor dashboard panel ${i}`,
+      })),
+    ];
+    const retiredOneTimeOut = analyzeOfflinePruning(retiredOneTimeEps, installedPrecision);
+    expect(retiredOneTimeOut.unused_skills.find((u) => u.skill === "convex-setup-auth")).toMatchObject({
+      reason: "no_relevant_tasks",
+      recommended_action: "keep_domain_specific",
+    });
+
+    // Shallow git clones must ignore synthetic addition dates at the shallow boundary
+    const fullGit = makeTempDir("v074-full-git-");
+    const shallowGit = makeTempDir("v074-shallow-git-");
+    mkdirSync(join(fullGit, ".agents", "skills", "stripe-billing"), { recursive: true });
+    writeFileSync(
+      join(fullGit, ".agents", "skills", "stripe-billing", "SKILL.md"),
+      "---\nname: stripe-billing\ndescription: Stripe webhooks\n---\n",
+      "utf8",
+    );
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@example.com" };
+    spawnSync("git", ["-C", fullGit, "init"], { env: gitEnv });
+    spawnSync("git", ["-C", fullGit, "add", "."], { env: gitEnv });
+    spawnSync("git", ["-C", fullGit, "commit", "-m", "initial"], { env: { ...gitEnv, GIT_AUTHOR_DATE: "2026-01-15T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-15T00:00:00Z" } });
+    writeFileSync(join(fullGit, "README.md"), "updated\n", "utf8");
+    spawnSync("git", ["-C", fullGit, "add", "README.md"], { env: gitEnv });
+    spawnSync("git", ["-C", fullGit, "commit", "-m", "later"], { env: { ...gitEnv, GIT_AUTHOR_DATE: "2026-12-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-12-01T00:00:00Z" } });
+    spawnSync("git", ["clone", "--depth=1", `file://${fullGit}`, shallowGit], { env: gitEnv });
+    const fullSkills = discoverInstalledRepoSkills(fullGit);
+    const shallowSkills = discoverInstalledRepoSkills(shallowGit);
+    expect(fullSkills[0]?.addedAtMs).toBe(Date.parse("2026-01-15T00:00:00Z"));
+    expect(shallowSkills[0]?.addedAtMs).toBeUndefined();
   });
 
   test("v0.6.0: reins fix CLI, replay export-harbor, and replay ab dry-run end-to-end", () => {

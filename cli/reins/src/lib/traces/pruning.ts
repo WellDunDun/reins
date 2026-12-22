@@ -113,12 +113,41 @@ function skillKeywords(name: string, path: string): Array<string> {
   return [...slug, ...[...words].filter((word) => !slug.has(word)).slice(0, 12)];
 }
 
+function readShallowBoundaries(root: string): Set<string> {
+  const boundaries = new Set<string>();
+  const pathRes = spawnSync("git", ["-C", root, "rev-parse", "--git-path", "shallow"], {
+    encoding: "utf8",
+    shell: false,
+    timeout: 2000,
+  });
+  if (pathRes.status !== 0 || !pathRes.stdout) {return boundaries;}
+  const shallowPath = resolve(root, pathRes.stdout.trim());
+  if (!existsSync(shallowPath)) {return boundaries;}
+  try {
+    const fd = openSync(shallowPath, "r");
+    try {
+      const buf = Buffer.alloc(64 * 1024);
+      const bytes = readSync(fd, buf);
+      for (const line of buf.toString("utf8", 0, bytes).split(/\r?\n/)) {
+        const sha = line.trim();
+        if (sha) {boundaries.add(sha);}
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // ignore unreadable shallow file
+  }
+  return boundaries;
+}
+
 function discoverSkillAddedDates(root: string, existingRoots: ReadonlyArray<string>): Map<string, number> {
   const addedAt = new Map<string, number>();
   if (existingRoots.length === 0) {return addedAt;}
+  const shallowBoundaries = readShallowBoundaries(root);
   const res = spawnSync(
     "git",
-    ["-C", root, "log", "--diff-filter=A", "--relative", "--format=COMMIT %ct", "--name-only", "--", ...existingRoots],
+    ["-C", root, "log", "--diff-filter=A", "--relative", "--format=COMMIT %ct %H", "--name-only", "--", ...existingRoots],
     { encoding: "utf8", shell: false, timeout: 3000 },
   );
   if (res.status !== 0 || !res.stdout) {return addedAt;}
@@ -127,8 +156,12 @@ function discoverSkillAddedDates(root: string, existingRoots: ReadonlyArray<stri
     const line = rawLine.trim();
     if (!line) {continue;}
     if (line.startsWith("COMMIT ")) {
-      const sec = Number.parseInt(line.slice(7), 10);
-      currentMs = Number.isFinite(sec) && sec > 0 ? sec * 1000 : undefined;
+      const [, secStr, sha] = line.split(" ");
+      const sec = Number.parseInt(secStr ?? "", 10);
+      currentMs =
+        sha && !shallowBoundaries.has(sha) && Number.isFinite(sec) && sec > 0
+          ? sec * 1000
+          : undefined;
       continue;
     }
     if (currentMs !== undefined) {
@@ -376,10 +409,10 @@ function diagnoseUnusedSkill(
       (slugPhraseRe !== null && slugPhraseRe.test(text)) ||
       (singleNameAllowed && terms.has(distinctiveSingleName));
     const matches = specificKeywords.filter((word) => terms.has(word));
-    // Require at least one distinctive slug term (when the skill has any) so generic
-    // description overlap cannot trigger false gaps for an unrelated topic.
+    // Require at least one distinctive slug term (unless the skill has no slug keywords)
+    // so generic description overlap cannot trigger false gaps for an unrelated topic.
     const hasSlugAnchor =
-      specificSlugKeywords.size === 0 || matches.some((word) => specificSlugKeywords.has(word));
+      slugKeywords.size === 0 || matches.some((word) => specificSlugKeywords.has(word));
     if (!directHit && (matches.length < 2 || !hasSlugAnchor)) {continue;}
     relevant++;
     if (isAdverse(ep) || ep.error_count > 0 || ep.corrections.length > 0) {adverse++;}
@@ -406,6 +439,12 @@ function diagnoseUnusedSkill(
       return {
         ...evidence, reason: "no_relevant_tasks", recommended_action: "keep_domain_specific",
         explanation: `Used in ${evidence.prior_model_uses} older-model sessions, but 0 of ${episodes.length} ${retired.newest_family} sessions matched the skill's domain [${domainPreview.join(", ") || name}].`,
+      };
+    }
+    if (isOneTimeSkill && adverse < 2) {
+      return {
+        ...evidence, reason: "no_relevant_tasks", recommended_action: "keep_domain_specific",
+        explanation: `One-time setup/migration skill — matched [${matched.join(", ") || name}] across ${relevant} session(s) with ${adverse} adverse; expected to stay idle once setup is complete.`,
       };
     }
     return {
