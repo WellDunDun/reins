@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import type { Dirent } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -14,10 +15,14 @@ import { collapseCorrelatedItems, computeEvidenceMetrics } from "./analyzer";
 import { isHarnessNoise, redactText } from "./parser";
 
 export interface InstalledSkill {
+  addedAtMs?: number;
   keywords: Array<string>;
   name: string;
   path: string;
 }
+
+const ONE_TIME_SKILL_RE =
+  /(?:^|[-_.])(?:setup|quickstart|bootstrap|init|onboarding|migrate|migration)(?:[-_.]|$)/i;
 
 const REPO_SKILL_ROOTS = [
   join(".claude", "skills"),
@@ -35,34 +40,37 @@ const REPO_SKILL_ROOTS = [
 
 const STOPWORDS = new Set((
   "the and for are you your this that with from into onto over under only not but can all any has have had its our their " +
+  "was were been being " +
   "they them him her she his hers ours yours theirs self myself yourself itself ourselves themselves " +
   "don doesn didn isn aren wasn weren hasn haven hadn won wouldn couldn shouldn mustn ain " +
   "everything something anything nothing everyone someone anyone everyone nobody " +
   "when where what which how why who whom whose will would could should must may might before after then than also even still back " +
   "here there both most many much very well just like want wants wanted good best real true false null none some same such able " +
   "off out down away near far yet too via per etc yes please thanks thank sure okay " +
-  "use used uses using skill skills agent agents code codebase file files run runs running work works make makes made help user users " +
+  "use used uses using skill skills agent agents code codebase file files run runs running work works working make makes made making help user users " +
   "name names description instructions instruction example examples command commands step steps tool tools task tasks " +
   "always never often sometimes each every more about through these those other new old need needs project projects repo repository " +
-  "read reads write writes writing check checks add adds create creates created update updates updated change changes changed " +
-  "path paths first last next prev previous latest recent follow follows based build builds built find finds finding search " +
+  "read reads write writes writing check checks checking add adds adding create creates created creating update updates updated updating change changes changed " +
+  "path paths first last next prev previous latest recent follow follows based build builds built building find finds finding search " +
   "page pages main text data one two three non item items set sets get gets current time times existing exist exists " +
   "does done exact exactly without call calls called guide guides right left full turn turns reference references " +
   "install installed installing effect effects app apps origin disk line lines list show edit edits value values type types " +
-  "state status config session sessions default defaults output input error errors fix fixes fixed test tests testing " +
+  "state status config configuration session sessions default defaults output input error errors fix fixes fixed fixing test tests testing " +
   "remove delete keep take takes give gives let lets see try put way ways part parts case cases mode info note " +
-  "rule rules doc docs spec plan issue issues branch commit push pull diff log logs start stop open close load save " +
+  "rule rules doc docs spec plan issue issues branch commit push pull diff log logs start stop open close load loading save " +
   "copy move pass fail failed passing thread threads window screen view views button click form field fields label title " +
   "header footer body content block section group index key keys pair map array object string number boolean " +
-  "function method class module package import export return async await sync local remote global public private " +
-  "static common shared core base root src dist dir folder format style styles option options flag flags arg args " +
-  "param params result results response request message messages event events action actions handler source target " +
+  "function functions method methods class classes module modules package packages dependency dependencies import export return async await sync local remote global public private " +
+  "static common shared core base root src dist dir folder format style styles option options flag flags arg args argument arguments " +
+  "param params property properties asset assets access integration runner generate generated link links deep url json cli helper helpers " +
+  "component components version versions development practice practices authoring resolve resolving " +
+  "result results response request message messages event events action actions handler source target " +
   "active valid invalid empty clean simple basic quick fast slow high low large small long short today now already " +
   "instead rather across around between during within since until while though although because whether unless " +
   "however therefore otherwise actually really usually ensure avoid prefer include includes including support supports " +
   "provide provides require requires required allow allows enable disable handle handles apply applies match matches " +
   "report reports verify validate detect trigger triggers invoke invoked prompt prompts context model models " +
-  "workflow workflows setup overview summary details usage version web native github " +
+  "workflow workflows setup overview summary details usage web native github " +
   "improve improves improved improving implement implements implemented implementing missing purpose auto"
 ).split(" "));
 
@@ -105,16 +113,46 @@ function skillKeywords(name: string, path: string): Array<string> {
   return [...slug, ...[...words].filter((word) => !slug.has(word)).slice(0, 12)];
 }
 
+function discoverSkillAddedDates(root: string, existingRoots: ReadonlyArray<string>): Map<string, number> {
+  const addedAt = new Map<string, number>();
+  if (existingRoots.length === 0) {return addedAt;}
+  const res = spawnSync(
+    "git",
+    ["-C", root, "log", "--diff-filter=A", "--relative", "--format=COMMIT %ct", "--name-only", "--", ...existingRoots],
+    { encoding: "utf8", shell: false, timeout: 3000 },
+  );
+  if (res.status !== 0 || !res.stdout) {return addedAt;}
+  let currentMs: number | undefined;
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {continue;}
+    if (line.startsWith("COMMIT ")) {
+      const sec = Number.parseInt(line.slice(7), 10);
+      currentMs = Number.isFinite(sec) && sec > 0 ? sec * 1000 : undefined;
+      continue;
+    }
+    if (currentMs !== undefined) {
+      const normalized = line.replaceAll("\\", "/");
+      // git log runs newest-first; the first A entry is when the current copy of the file was added.
+      if (!addedAt.has(normalized)) {
+        addedAt.set(normalized, currentMs);
+      }
+    }
+  }
+  return addedAt;
+}
+
 /**
  * Discover repo-local installed skills (`SKILL.md` under standard skill directories).
  */
 export function discoverInstalledRepoSkills(targetDir: string): Array<InstalledSkill> {
   const root = realpathSync(resolve(targetDir));
   const found = new Map<string, InstalledSkill>();
+  const existingRoots = REPO_SKILL_ROOTS.filter((relBase) => existsSync(join(root, relBase)));
+  const addedDates = discoverSkillAddedDates(root, existingRoots);
 
-  for (const relBase of REPO_SKILL_ROOTS) {
+  for (const relBase of existingRoots) {
     const baseDir = join(root, relBase);
-    if (!existsSync(baseDir)) {continue;}
     let entries: Array<Dirent>;
     try {
       entries = readdirSync(baseDir, { withFileTypes: true });
@@ -130,7 +168,16 @@ export function discoverInstalledRepoSkills(targetDir: string): Array<InstalledS
         if (!isContainedInRoot(root, real) || !statSync(real).isFile()) {continue;}
         const name = basename(dirname(skillFile)).toLowerCase();
         if (!found.has(name)) {
-          found.set(name, { name, path: relative(root, skillFile), keywords: skillKeywords(name, real) });
+          const relPath = relative(root, skillFile);
+          const normRel = relPath.replaceAll("\\", "/");
+          const normReal = relative(root, real).replaceAll("\\", "/");
+          const addedAtMs = addedDates.get(normRel) ?? addedDates.get(normReal);
+          found.set(name, {
+            name,
+            path: relPath,
+            keywords: skillKeywords(name, real),
+            ...(addedAtMs !== undefined ? { addedAtMs } : null),
+          });
         }
       } catch {
         // ignore broken symlink
@@ -306,12 +353,16 @@ function diagnoseUnusedSkill(
   const distinctiveSingleName =
     slugParts.length === 1 && lowerName.length >= 5 && !STOPWORDS.has(lowerName) ? lowerName : "";
 
-  // Drop background repo vocabulary that appears in >35% of sessions once corpus is >= 6 sessions.
-  const maxDocFreq = episodes.length >= 6 ? Math.floor(episodes.length * 0.35) : episodes.length;
+  // Drop background repo vocabulary that appears in >35% of intent-bearing sessions
+  // (excluding empty-intent sessions so subagent/instruction-only traces don't inflate the denominator).
+  const intentSessionCount = episodes.filter((ep) => (intents.get(ep)?.terms.size ?? 0) > 0).length;
+  const maxDocFreq = intentSessionCount >= 6 ? Math.floor(intentSessionCount * 0.35) : intentSessionCount;
   const specificKeywords = keywords.filter((word) => (docFreq.get(word) ?? 0) <= maxDocFreq);
+  const slugKeywords = new Set(domainWords(lowerName));
+  const specificSlugKeywords = new Set(specificKeywords.filter((word) => slugKeywords.has(word)));
   const singleNameAllowed =
     distinctiveSingleName.length > 0 &&
-    (episodes.length < 6 || (docFreq.get(distinctiveSingleName) ?? 0) <= Math.floor(episodes.length * 0.5));
+    (intentSessionCount < 6 || (docFreq.get(distinctiveSingleName) ?? 0) <= Math.floor(intentSessionCount * 0.5));
 
   const hits = new Map<string, number>();
   let relevant = 0;
@@ -325,7 +376,11 @@ function diagnoseUnusedSkill(
       (slugPhraseRe !== null && slugPhraseRe.test(text)) ||
       (singleNameAllowed && terms.has(distinctiveSingleName));
     const matches = specificKeywords.filter((word) => terms.has(word));
-    if (!directHit && matches.length < 2) {continue;}
+    // Require at least one distinctive slug term (when the skill has any) so generic
+    // description overlap cannot trigger false gaps for an unrelated topic.
+    const hasSlugAnchor =
+      specificSlugKeywords.size === 0 || matches.some((word) => specificSlugKeywords.has(word));
+    if (!directHit && (matches.length < 2 || !hasSlugAnchor)) {continue;}
     relevant++;
     if (isAdverse(ep) || ep.error_count > 0 || ep.corrections.length > 0) {adverse++;}
     if (directHit) {hits.set(lowerName, (hits.get(lowerName) ?? 0) + 1);}
@@ -337,10 +392,16 @@ function diagnoseUnusedSkill(
     relevant_sessions: relevant, relevant_adverse_sessions: adverse,
     prior_model_uses: retired?.older_sessions_with_skill ?? 0, matched_keywords: matched,
   };
+  const isOneTimeSkill = ONE_TIME_SKILL_RE.test(lowerName);
   if (retired) {
-    const hasSpecificDomain = specificKeywords.length >= 2 || compound.length > 0 || singleNameAllowed;
-    const hasIntentCorpus = episodes.some((ep) => (intents.get(ep)?.terms.size ?? 0) > 0);
-    if (hasSpecificDomain && hasIntentCorpus && relevant === 0) {
+    const hasIntentCorpus = intentSessionCount > 0;
+    if (!hasIntentCorpus) {
+      return {
+        ...evidence, reason: "low_sample", recommended_action: "review",
+        explanation: `Used in ${evidence.prior_model_uses} older-model sessions and 0 of ${episodes.length} ${retired.newest_family} sessions, but newer sessions had no readable user intent to verify domain relevance.`,
+      };
+    }
+    if (relevant === 0) {
       const domainPreview = (specificKeywords.length > 0 ? specificKeywords : keywords).slice(0, 5);
       return {
         ...evidence, reason: "no_relevant_tasks", recommended_action: "keep_domain_specific",
@@ -349,10 +410,16 @@ function diagnoseUnusedSkill(
     }
     return {
       ...evidence, reason: "model_retired", recommended_action: "archive_or_prune",
-      explanation: `Used in ${evidence.prior_model_uses} older-model sessions and 0 of ${episodes.length} sessions on ${retired.newest_family}.`,
+      explanation: `Used in ${evidence.prior_model_uses} older-model sessions and 0 of ${episodes.length} sessions on ${retired.newest_family} despite ${relevant} relevant session(s).`,
     };
   }
   if (relevant >= 2) {
+    if (isOneTimeSkill && adverse < 2) {
+      return {
+        ...evidence, reason: "no_relevant_tasks", recommended_action: "keep_domain_specific",
+        explanation: `One-time setup/migration skill — matched [${matched.join(", ") || name}] across ${relevant} session(s) with ${adverse} adverse; expected to stay idle once setup is complete.`,
+      };
+    }
     return {
       ...evidence, reason: "trigger_gap", recommended_action: "improve_trigger",
       explanation: `${relevant} sessions matched [${matched.join(", ") || name}] (${adverse} with friction), but the skill never triggered.`,
@@ -362,13 +429,28 @@ function diagnoseUnusedSkill(
     const domainPreview = (specificKeywords.length > 0 ? specificKeywords : keywords).slice(0, 5);
     return {
       ...evidence, reason: "no_relevant_tasks", recommended_action: "keep_domain_specific",
-      explanation: `0 of ${episodes.length} sessions matched the skill's domain [${domainPreview.join(", ") || name}].`,
+      explanation: isOneTimeSkill
+        ? `One-time setup/migration skill — 0 of ${episodes.length} sessions required [${domainPreview.join(", ") || name}].`
+        : `0 of ${episodes.length} sessions matched the skill's domain [${domainPreview.join(", ") || name}].`,
     };
   }
   return {
     ...evidence, reason: "low_sample", recommended_action: "review",
     explanation: `${relevant} of ${episodes.length} sessions matched the domain, leaving too little evidence to recommend pruning.`,
   };
+}
+
+function filterEpisodesSinceSkillAdded(
+  episodes: Array<TraceEpisode>,
+  addedAtMs?: number,
+): Array<TraceEpisode> {
+  if (addedAtMs === undefined || !Number.isFinite(addedAtMs) || addedAtMs <= 0) {
+    return episodes;
+  }
+  return episodes.filter((ep) => {
+    const ts = Date.parse(ep.timestamp);
+    return !Number.isFinite(ts) || ts >= addedAtMs;
+  });
 }
 
 export function analyzeOfflinePruning(
@@ -407,13 +489,19 @@ export function analyzeOfflinePruning(
             ep.skills_invoked.some((s) => s.toLowerCase() === name),
         );
         if (!invokedOnOtherCurrentHarness) {
-          const retiredIndex = buildIntentIndex(retired.current);
-          unusedSkills.push(
-            diagnoseUnusedSkill(installed, retired.current, retiredIndex.intents, retiredIndex.docFreq, retired.candidate),
-          );
+          const retiredEligible = filterEpisodesSinceSkillAdded(retired.current, installed.addedAtMs);
+          if (retiredEligible.length >= minSessionsForUnused) {
+            const retiredIndex = buildIntentIndex(retiredEligible);
+            unusedSkills.push(
+              diagnoseUnusedSkill(installed, retiredEligible, retiredIndex.intents, retiredIndex.docFreq, retired.candidate),
+            );
+          }
         }
       } else if (!invoked.has(name)) {
-        unusedSkills.push(diagnoseUnusedSkill(installed, episodes, intents, docFreq));
+        const eligible = filterEpisodesSinceSkillAdded(episodes, installed.addedAtMs);
+        if (eligible.length < minSessionsForUnused) {continue;}
+        const index = eligible.length === episodes.length ? { intents, docFreq } : buildIntentIndex(eligible);
+        unusedSkills.push(diagnoseUnusedSkill(installed, eligible, index.intents, index.docFreq));
       }
     }
   }

@@ -12,7 +12,7 @@ import { renderTracesMarkdown } from "./lib/traces/analyzer";
 import { HARNESS_NAMES } from "./lib/types";
 import type { HarnessName } from "./lib/types";
 
-const VERSION = "0.7.3";
+const VERSION = "0.7.4";
 
 const harnessFlag = Flag.Literals("harness", ["auto", ...HARNESS_NAMES] as const).pipe(
   Flag.withDefault("auto" as "auto" | HarnessName),

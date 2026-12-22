@@ -3139,6 +3139,76 @@ describe("executable enforcement and intervention CLI", () => {
     }));
     const instrPruning = analyzeOfflinePruning(instrOnlyEpisodes, discoverInstalledRepoSkills(repoDir));
     expect(instrPruning.unused_skills.find((u) => u.skill === "stripe-billing")?.reason).toBe("no_relevant_tasks");
+
+    // 6. v0.7.4 skill-hygiene precision: install-date filtering, empty-intent model_retired guard,
+    //    one-time setup skills, and slug-anchor / intent-denominator background filtering.
+    const precisionRepo = makeTempDir("v074-skill-precision-");
+    mkdirSync(join(precisionRepo, ".agents", "skills", "convex-setup-auth"), { recursive: true });
+    writeFileSync(
+      join(precisionRepo, ".agents", "skills", "convex-setup-auth", "SKILL.md"),
+      "---\nname: convex-setup-auth\ndescription: Setup Convex authentication providers and login flows.\n---\n",
+      "utf8",
+    );
+    mkdirSync(join(precisionRepo, ".agents", "skills", "flutter-fix-layout-issues"), { recursive: true });
+    writeFileSync(
+      join(precisionRepo, ".agents", "skills", "flutter-fix-layout-issues", "SKILL.md"),
+      "---\nname: flutter-fix-layout-issues\ndescription: Diagnose Flutter widget overflow and Dart layout issues.\n---\n",
+      "utf8",
+    );
+    mkdirSync(join(precisionRepo, ".agents", "skills", "revyl-cli-auth-bypass"), { recursive: true });
+    writeFileSync(
+      join(precisionRepo, ".agents", "skills", "revyl-cli-auth-bypass", "SKILL.md"),
+      "---\nname: revyl-cli-auth-bypass\ndescription: Configure Revyl CLI auth bypass for iOS and Android Flutter builds.\n---\n",
+      "utf8",
+    );
+    mkdirSync(join(precisionRepo, ".agents", "skills", "convex-functions"), { recursive: true });
+    writeFileSync(
+      join(precisionRepo, ".agents", "skills", "convex-functions", "SKILL.md"),
+      "---\nname: convex-functions\ndescription: Write Convex queries, mutations, and server functions.\n---\n",
+      "utf8",
+    );
+    const installedPrecision = discoverInstalledRepoSkills(precisionRepo);
+    const june1 = Date.parse("2026-06-01T00:00:00.000Z");
+    const july1 = Date.parse("2026-07-01T00:00:00.000Z");
+    const precisionEps = [
+      // 6 intent-bearing Flutter/Convex sessions in May/June + 6 empty-intent subagent sessions
+      ...Array.from({ length: 6 }, (_, i) => ({
+        ...makeEp(`pf-${i}`, "v074-demo", ["other-skill"], false),
+        timestamp: `2026-05-1${i}T12:00:00.000Z`,
+        model: "gpt-5.6",
+        skills_invoked: i < 2 ? ["convex-functions"] : ["other-skill"],
+        goal: `Fix Flutter Dart iOS Android Convex auth screen that was broken in build ${i}`,
+      })),
+      ...Array.from({ length: 6 }, (_, i) => ({
+        ...makeEp(`pe-${i}`, "v074-demo", ["other-skill"], false),
+        timestamp: `2026-06-1${i}T12:00:00.000Z`,
+        model: "gpt-6.3",
+        goal: "# AGENTS.md instructions for /work/demo",
+      })),
+    ];
+    // Tag revyl-cli-auth-bypass as newly installed after all sessions -> omitted from unused_skills
+    const withDates = installedPrecision.map((s) =>
+      s.name === "revyl-cli-auth-bypass" ? { ...s, addedAtMs: july1 } : s.name === "flutter-fix-layout-issues" ? { ...s, addedAtMs: june1 } : s,
+    );
+    const precisionOut = analyzeOfflinePruning(precisionEps, withDates);
+    expect(precisionOut.unused_skills.find((u) => u.skill === "revyl-cli-auth-bypass")).toBeUndefined();
+    expect(precisionOut.unused_skills.find((u) => u.skill === "flutter-fix-layout-issues")).toMatchObject({
+      reason: "no_relevant_tasks",
+      sessions_checked: 6,
+    });
+    expect(precisionOut.unused_skills.find((u) => u.skill === "convex-setup-auth")).toMatchObject({
+      reason: "no_relevant_tasks",
+      recommended_action: "keep_domain_specific",
+    });
+    // Empty-intent newer-model cohort must NOT claim model_retired -> archive_or_prune
+    expect(precisionOut.unused_skills.find((u) => u.skill === "convex-functions")).toMatchObject({
+      reason: "low_sample",
+      recommended_action: "review",
+    });
+    // Without install-date filter, flutter-fix-layout-issues and revyl-cli-auth-bypass still must NOT false-trigger
+    const noDateOut = analyzeOfflinePruning(precisionEps, installedPrecision);
+    expect(noDateOut.unused_skills.find((u) => u.skill === "flutter-fix-layout-issues")?.reason).toBe("no_relevant_tasks");
+    expect(noDateOut.unused_skills.find((u) => u.skill === "revyl-cli-auth-bypass")?.reason).toBe("no_relevant_tasks");
   });
 
   test("v0.6.0: reins fix CLI, replay export-harbor, and replay ab dry-run end-to-end", () => {
